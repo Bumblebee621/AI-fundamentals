@@ -2,6 +2,9 @@ import search
 import random
 import math
 import itertools
+import heapq
+from bisect import bisect_left
+from time import perf_counter
 
 
 ids = ["212268379", "211579644"]
@@ -13,18 +16,20 @@ class SpiderManProblem(search.Problem):
 
     def __init__(self, initial):
         """Build the static city data and the initial search state."""
-        city_map = initial["map"]
-        heights = initial["heights"]
-        spiderman = initial["spiderman"]
-        self.swing_range = spiderman["swing_range"]
-        self.max_web_fluid = spiderman["max_web_fluid"]
-        self.villain_damage = spiderman["villain_damage"]
+        setup_deadline = perf_counter() + 2.0
+        self.city_map = tuple(tuple(row) for row in initial["map"])
+        self.heights = tuple(tuple(row) for row in initial["heights"])
+        self.spiderman = dict(initial["spiderman"])
+        self.spiderman["starting_location"] = tuple(self.spiderman["starting_location"])
+        self.swing_range = self.spiderman["swing_range"]
+        self.max_web_fluid = self.spiderman["max_web_fluid"]
+        self.villain_damage = self.spiderman["villain_damage"]
 
         # The reachable swing destinations and their costs depend only on the map.
-        rows, columns = len(city_map), len(city_map[0])
+        rows, columns = len(self.city_map), len(self.city_map[0])
         directions = ((-1, 0), (1, 0), (0, -1), (0, 1))
         self.swing_costs = {}
-        for row, tiles in enumerate(city_map):
+        for row, tiles in enumerate(self.city_map):
             for column, tile in enumerate(tiles):
                 if tile == "I":
                     continue
@@ -32,6 +37,7 @@ class SpiderManProblem(search.Problem):
                 if tile == "D":
                     self.destination = location
 
+                #Calculate the costs
                 costs = {}
                 for row_step, column_step in directions:
                     for distance in range(1, self.swing_range + 1):
@@ -39,18 +45,40 @@ class SpiderManProblem(search.Problem):
                         target_column = column + distance * column_step
                         if not (0 <= target_row < rows and 0 <= target_column < columns):
                             break
-                        if city_map[target_row][target_column] == "I":
+                        if self.city_map[target_row][target_column] == "I":
                             break
-                        height_change = heights[target_row][target_column] - heights[row][column]
+                        height_change = self.heights[target_row][target_column] - self.heights[row][column]
                         costs[(target_row, target_column)] = distance + max(0, height_change)
                 self.swing_costs[location] = costs
 
-        self.villain_cycles = []
-        for patrol in initial["villains"].values():
+        # Reverse the directed swings that fit in a full tank.
+        reverse_swings = {location: [] for location in self.swing_costs}
+        for source, targets in self.swing_costs.items():
+            for target, cost in targets.items():
+                if cost <= self.max_web_fluid:
+                    reverse_swings[target].append(source)
+
+        # Each swing takes one turn, regardless of its fluid cost.
+        self.min_swings_to_goal = {self.destination: 0}
+        frontier = [(0, self.destination)]
+        while frontier:
+            swings, target = heapq.heappop(frontier)
+            if swings != self.min_swings_to_goal[target]:
+                continue
+            for source in reverse_swings[target]:
+                next_swings = swings + 1
+                if next_swings < self.min_swings_to_goal.get(source, math.inf):
+                    self.min_swings_to_goal[source] = next_swings
+                    heapq.heappush(frontier, (next_swings, source))
+
+        self.villain_cycles: dict[str, tuple[tuple[int, int], ...]] = {}
+        for name, patrol in initial["villains"].items():
             path = tuple(tuple(location) for location in patrol)
             # Walk back along the same path without repeating the endpoints.
-            self.villain_cycles.append(path + path[-2:0:-1])
-        self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles))
+            self.villain_cycles[name] = path + path[-2:0:-1]
+        self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles.values()))
+        self.villain_positions_by_phase: dict[int, dict[str, tuple[int, int]]] = {}
+        self.get_villain_positions(0)
 
         self.web_caches = {
             tuple(cache["location"]): (index, cache["refill_amount"], cache["cooldown"])
@@ -59,15 +87,33 @@ class SpiderManProblem(search.Problem):
 
         # State fields: location, web fluid, patrol phase, cache cooldowns, finished.
         initial_state = (
-            tuple(spiderman["starting_location"]),
-            spiderman["starting_web_fluid"],
+            self.spiderman["starting_location"],
+            self.spiderman["starting_web_fluid"],
             0,
             (0,) * len(self.web_caches),
             False,
         )
         super().__init__(initial_state)
+        try:
+            self._fluid_table = _FluidTable(self, setup_deadline)
+        except _TableBudgetReached:
+            self._fluid_table = None
 
-    def actions(self, state):
+    def get_villain_positions(self, turn: int) -> dict[str, tuple[int, int]]:
+        """Return each villain's location after turn actions; turn 0 is the start."""
+        if turn < 0:
+            raise ValueError("turn must be non-negative")
+        # Patrols repeat, so equivalent turns share one cached entry.
+        phase = turn % self.patrol_period
+        if phase not in self.villain_positions_by_phase:
+            self.villain_positions_by_phase[phase] = {
+                name: cycle[phase % len(cycle)]
+                for name, cycle in self.villain_cycles.items()
+            }
+        # Callers can inspect or modify the returned dictionary without changing the cache.
+        return self.villain_positions_by_phase[phase].copy()
+
+    def actions(self, state: tuple[tuple[int, int], int, int, tuple[int, ...], bool]) -> list[tuple]:
         """Return the valid actions that can be executed in the given state."""
         location, _, _, cooldowns, finished = state
         if finished:
@@ -101,8 +147,8 @@ class SpiderManProblem(search.Problem):
             next_cooldowns[index] = cooldown
 
         next_phase = (patrol_phase + 1) % self.patrol_period
-        for cycle in self.villain_cycles:
-            if cycle[next_phase % len(cycle)] == location:
+        for villain_location in self.get_villain_positions(next_phase).values():
+            if villain_location == location:
                 fluid -= self.villain_damage
 
         if fluid < 0:
@@ -114,18 +160,177 @@ class SpiderManProblem(search.Problem):
         return state[-1]
 
     def h(self, node):
-        """
-        Heuristic function for A* search.
-        Estimates the minimum number of turns needed to reach the goal.
-        """
-        raise NotImplementedError
+        """Estimate turns to finish from this location with the available web fluid."""
+        location, fluid, _, cooldowns, finished = node.state
+        if finished:
+            return 0
+        if self._fluid_table is not None:
+            return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
+        return self.min_swings_to_goal.get(location, math.inf) + 1
+
+
+class _TableBudgetReached(Exception):
+    """Use the terrain estimate when the optional fluid table exceeds its budget."""
+
+
+class _FluidTable:
+    """Minimum fluid needed to arrive within each turn count, remembering one cache."""
+
+    def __init__(self, problem, deadline):
+        self.free = {}
+        self.variants = {}
+        incoming = self._reverse_edges(problem, deadline)
+        goal = self.free[problem.destination]
+        self.labels = self._arrival_labels(incoming, goal, problem.max_web_fluid, deadline)
+        self._check_time(deadline)
+
+    @staticmethod
+    def _check_time(deadline):
+        if perf_counter() >= deadline:
+            raise _TableBudgetReached
+
+    def _reverse_edges(self, problem, deadline):
+        self._check_time(deadline)
+        damage = {}
+        for cycle in problem.villain_cycles.values():
+            tile = cycle[0]
+            for position in cycle:
+                self._check_time(deadline)
+                if position != tile:
+                    break
+            else:
+                damage[tile] = damage.get(tile, 0) + problem.villain_damage
+
+        states = []
+        incoming = []
+        for tile in problem.swing_costs:
+            self._check_time(deadline)
+            self.free[tile] = len(states)
+            states.append((tile, None, 0))
+            incoming.append([])
+
+        def state_id(tile, cache_tile, remaining):
+            if remaining <= 0 or tile == problem.destination:
+                return self.free[tile]
+            if tile != cache_tile:
+                reach = problem.swing_range
+                rows = abs(tile[0] - cache_tile[0])
+                cols = abs(tile[1] - cache_tile[1])
+                fastest_return = (rows + reach - 1) // reach + (cols + reach - 1) // reach
+                if fastest_return >= remaining:
+                    return self.free[tile]
+
+            cache_index = problem.web_caches[cache_tile][0]
+            timers = self.variants.setdefault(tile, {}).setdefault(cache_index, {})
+            if remaining not in timers:
+                timers[remaining] = len(states)
+                states.append((tile, cache_tile, remaining))
+                incoming.append([])
+            return timers[remaining]
+
+        edge_count = 0
+
+        def add_edge(source, target, spend, refill=0):
+            nonlocal edge_count
+            if edge_count >= 1_000_000:
+                raise _TableBudgetReached
+            incoming[target].append((source, spend, refill))
+            edge_count += 1
+
+        # Refills discover timer states. The same loop visits each newly appended state.
+        for source, (tile, cache_tile, remaining) in enumerate(states):
+            self._check_time(deadline)
+            if tile == problem.destination:
+                continue
+            for target, cost in problem.swing_costs[tile].items():
+                self._check_time(deadline)
+                spend = cost + damage.get(target, 0)
+                if spend <= problem.max_web_fluid:
+                    add_edge(source, state_id(target, cache_tile, remaining - 1), spend)
+            if remaining:
+                add_edge(source, state_id(tile, cache_tile, remaining - 1), damage.get(tile, 0))
+            cache = problem.web_caches.get(tile)
+            if cache is not None and tile != cache_tile:
+                _, amount, cooldown = cache
+                add_edge(source, state_id(tile, tile, cooldown), damage.get(tile, 0), amount)
+        return incoming
+
+    def _arrival_labels(self, incoming, goal, capacity, deadline):
+        # More turns are useful only when they allow a smaller starting supply.
+        labels = {goal: [(0, 0)]}
+        layer = {goal: 0}
+        label_count = 1
+        turns = 0
+        while layer:
+            turns += 1
+            following = {}
+            for target, needed in layer.items():
+                self._check_time(deadline)
+                for source, spend, refill in incoming[target]:
+                    self._check_time(deadline)
+                    # For a refill the tank cap applies before end-of-turn damage.
+                    before_spending = needed + spend
+                    if before_spending > capacity:
+                        continue
+                    required = max(0, before_spending - refill)
+                    previous = labels.get(source)
+                    if previous and required >= -previous[-1][0]:
+                        continue
+                    if required < following.get(source, math.inf):
+                        if source not in following and label_count + len(following) >= 500_000:
+                            raise _TableBudgetReached
+                        following[source] = required
+            for source, required in following.items():
+                self._check_time(deadline)
+                labels.setdefault(source, []).append((-required, turns))
+            label_count += len(following)
+            layer = following
+        return labels
+
+    def _first_affordable(self, state_id, fluid):
+        # Negative fluid requirements increase with turns, allowing binary search.
+        labels = self.labels.get(state_id, ())
+        index = bisect_left(labels, (-fluid,))
+        return labels[index][1] if index < len(labels) else math.inf
+
+    def travel_turns(self, tile, fluid, cooldowns):
+        estimate = self._first_affordable(self.free[tile], fluid)
+        for cache_index, timers in self.variants.get(tile, {}).items():
+            state_id = timers.get(cooldowns[cache_index])
+            if state_id is not None:
+                estimate = max(estimate, self._first_affordable(state_id, fluid))
+        return estimate
 
 
 def create_spiderman_problem(game):
     return SpiderManProblem(game)
 
+def f(node, heuristic):
+    """Return the estimated total cost of a node."""
+    return node.path_cost + heuristic(node)
+
 
 def astar_search(problem, heuristic):
     """Return the goal node if found, None otherwise."""
-    
-    raise NotImplementedError
+    # The counter breaks priority ties without comparing the states themselves.
+    counter = itertools.count()
+    root = search.Node(problem.initial)
+    open = [(f(root, heuristic), next(counter), root)]
+    closed = set()
+    distance = {}
+
+    while open:
+        _, _, sigma = heapq.heappop(open)
+        if sigma.state not in closed or sigma.path_cost < distance[sigma.state]:
+            closed.add(sigma.state)
+            distance[sigma.state] = sigma.path_cost
+            if problem.goal_test(sigma.state):
+                return sigma # Return the goal node if found - not the path to the goal node.
+
+            for sigma_prime in sigma.expand(problem):
+                h_sigma_prime = heuristic(sigma_prime)
+                if h_sigma_prime < math.inf:
+                    f_sigma_prime = sigma_prime.path_cost + h_sigma_prime
+                    heapq.heappush(open, (f_sigma_prime, next(counter), sigma_prime))
+
+    return None
