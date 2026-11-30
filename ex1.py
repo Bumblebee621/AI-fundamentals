@@ -217,7 +217,10 @@ class SpiderManProblem(search.Problem):
         if finished:
             return 0
         if self._fluid_table is not None:
-            return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
+            try:
+                return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
+            except _TableBudgetReached:
+                self._fluid_table = None
         return self.min_swings_to_goal.get(location, math.inf) + 1
 
 
@@ -231,10 +234,16 @@ class _FluidTable:
     def __init__(self, problem, deadline):
         self.free = {}
         self.variants = {}
-        incoming = self._reverse_edges(problem, deadline)
+        self._incoming = self._reverse_edges(problem, deadline)
         goal = self.free[problem.destination]
-        self.labels = self._arrival_labels(incoming, goal, problem.max_web_fluid, deadline)
-        self._check_time(deadline)
+        self.labels = {goal: [(0, 0)]}
+        self._layer = {goal: 0}
+        self._label_count = 1
+        self._turns = 0
+        self._capacity = problem.max_web_fluid
+        self._budget_remaining = deadline - perf_counter()
+        if self._budget_remaining <= 0:
+            raise _TableBudgetReached
 
     @staticmethod
     def _check_time(deadline):
@@ -306,56 +315,72 @@ class _FluidTable:
                 add_edge(source, state_id(tile, tile, cooldown), damage.get(tile, 0), amount)
         return incoming
 
-    def _arrival_labels(self, incoming, goal, capacity, deadline):
-        # More turns are useful only when they allow a smaller starting supply.
-        labels = {goal: [(0, 0)]}
-        layer = {goal: 0}
-        label_count = 1
-        turns = 0
+    def _advance(self, deadline):
+        # Expand one backward turn layer; more turns help only if they reduce required fluid.
+        if perf_counter() >= deadline:
+            raise _TableBudgetReached
+        incoming = self._incoming
+        labels = self.labels
+        capacity = self._capacity
+        label_count = self._label_count
+        following = {}
         ops = 0
-        while layer:
-            if perf_counter() >= deadline:
-                raise _TableBudgetReached
-            turns += 1
-            following = {}
-            for target, needed in layer.items():
-                edges = incoming[target]
-                ops += len(edges)
-                if ops >= 1024:
-                    ops = 0
-                    if perf_counter() >= deadline:
+        for target, needed in self._layer.items():
+            edges = incoming[target]
+            ops += len(edges)
+            if ops >= 1024:
+                ops = 0
+                if perf_counter() >= deadline:
+                    raise _TableBudgetReached
+            for source, spend, refill in edges:
+                # For a refill the tank cap applies before end-of-turn damage.
+                before_spending = needed + spend
+                if before_spending > capacity:
+                    continue
+                required = max(0, before_spending - refill)
+                previous = labels.get(source)
+                if previous and required >= -previous[-1][0]:
+                    continue
+                if required < following.get(source, math.inf):
+                    if source not in following and label_count + len(following) >= 500_000:
                         raise _TableBudgetReached
-                for source, spend, refill in edges:
-                    # For a refill the tank cap applies before end-of-turn damage.
-                    before_spending = needed + spend
-                    if before_spending > capacity:
-                        continue
-                    required = max(0, before_spending - refill)
-                    previous = labels.get(source)
-                    if previous and required >= -previous[-1][0]:
-                        continue
-                    if required < following.get(source, math.inf):
-                        if source not in following and label_count + len(following) >= 500_000:
-                            raise _TableBudgetReached
-                        following[source] = required
-            for source, required in following.items():
-                labels.setdefault(source, []).append((-required, turns))
-            label_count += len(following)
-            layer = following
-        return labels
+                    following[source] = required
+        self._turns += 1
+        turns = self._turns
+        for source, required in following.items():
+            labels.setdefault(source, []).append((-required, turns))
+        self._label_count = label_count + len(following)
+        self._layer = following
+        if not following:
+            self._incoming = None
 
     def _first_affordable(self, state_id, fluid):
         # Negative fluid requirements increase with turns, allowing binary search.
-        labels = self.labels.get(state_id, ())
+        labels = self.labels.get(state_id)
+        if self._layer and (labels is None or -labels[-1][0] > fluid):
+            t0 = perf_counter()
+            deadline = t0 + self._budget_remaining
+            try:
+                while self._layer and (labels is None or -labels[-1][0] > fluid):
+                    self._advance(deadline)
+                    labels = self.labels.get(state_id)
+            finally:
+                self._budget_remaining -= perf_counter() - t0
+        if not labels:
+            return math.inf
         index = bisect_left(labels, (-fluid,))
         return labels[index][1] if index < len(labels) else math.inf
 
     def travel_turns(self, tile, fluid, cooldowns):
         estimate = self._first_affordable(self.free[tile], fluid)
+        if estimate == math.inf:
+            return math.inf
         for cache_index, timers in self.variants.get(tile, {}).items():
             state_id = timers.get(cooldowns[cache_index])
             if state_id is not None:
                 estimate = max(estimate, self._first_affordable(state_id, fluid))
+                if estimate == math.inf:
+                    return math.inf
         return estimate
 
 
