@@ -248,13 +248,18 @@ class _FluidTable:
     def __init__(self, problem, deadline, track_cooldowns=True):
         self.free = {}
         self.variants = {}
-        self._incoming = self._reverse_edges(problem, deadline, track_cooldowns)
+        self._incoming, self._refills = self._reverse_edges(problem, deadline, track_cooldowns)
+        num_states = len(self._incoming)
         goal = self.free[problem.destination]
-        self.labels = {goal: [(0, 0)]}
+        capacity = problem.max_web_fluid
+        self._capacity = capacity
+        self._best_needed = [capacity + 1] * num_states
+        self._best_needed[goal] = 0
+        self.labels = [[] for _ in range(num_states)]
+        self.labels[goal].append((0, 0))
         self._layer = {goal: 0}
         self._label_count = 1
         self._turns = 0
-        self._capacity = problem.max_web_fluid
         self._budget_remaining = deadline - perf_counter()
         if self._budget_remaining <= 0:
             raise _TableBudgetReached
@@ -274,12 +279,14 @@ class _FluidTable:
 
         states = []
         incoming = []
+        refills = []
         for idx, tile in enumerate(problem.swing_costs):
             if not (idx & 1023):
                 self._check_time(deadline)
             self.free[tile] = len(states)
             states.append((tile, None, 0))
             incoming.append([])
+            refills.append(None)
 
         def state_id(tile, cache_tile, remaining):
             if remaining <= 0 or tile == problem.destination:
@@ -298,6 +305,7 @@ class _FluidTable:
                 timers[remaining] = len(states)
                 states.append((tile, cache_tile, remaining))
                 incoming.append([])
+                refills.append(None)
             return timers[remaining]
 
         edge_count = 0
@@ -306,7 +314,14 @@ class _FluidTable:
             nonlocal edge_count
             if edge_count >= 1_000_000:
                 raise _TableBudgetReached
-            incoming[target].append((source, spend, refill))
+            if refill:
+                bucket = refills[target]
+                if bucket is None:
+                    refills[target] = [(source, spend, refill)]
+                else:
+                    bucket.append((source, spend, refill))
+            else:
+                incoming[target].append((source, spend))
             edge_count += 1
             if not (edge_count & 1023) and perf_counter() >= deadline:
                 raise _TableBudgetReached
@@ -343,14 +358,15 @@ class _FluidTable:
                 if cache is not None:
                     _, amount, _ = cache
                     add_edge(source, self.free[tile], damage.get(tile, 0), amount)
-        return incoming
+        return incoming, refills
 
     def _advance(self, deadline):
         # Expand one backward turn layer; more turns help only if they reduce required fluid.
         if perf_counter() >= deadline:
             raise _TableBudgetReached
         incoming = self._incoming
-        labels = self.labels
+        refills = self._refills
+        best_needed = self._best_needed
         capacity = self._capacity
         label_count = self._label_count
         following = {}
@@ -362,42 +378,52 @@ class _FluidTable:
                 ops = 0
                 if perf_counter() >= deadline:
                     raise _TableBudgetReached
-            for source, spend, refill in edges:
-                # For a refill the tank cap applies before end-of-turn damage.
-                before_spending = needed + spend
-                if before_spending > capacity:
-                    continue
-                required = max(0, before_spending - refill)
-                previous = labels.get(source)
-                if previous and required >= -previous[-1][0]:
-                    continue
-                if required < following.get(source, math.inf):
-                    if source not in following and label_count + len(following) >= 500_000:
-                        raise _TableBudgetReached
+                if label_count + len(following) >= 500_000:
+                    raise _TableBudgetReached
+            for source, spend in edges:
+                required = needed + spend
+                if required < best_needed[source]:
+                    best_needed[source] = required
                     following[source] = required
+            refill_edges = refills[target]
+            if refill_edges is not None:
+                for source, spend, refill in refill_edges:
+                    # For a refill the tank cap applies before end-of-turn damage.
+                    before_spending = needed + spend
+                    if before_spending <= capacity:
+                        required = before_spending - refill
+                        if required < 0:
+                            required = 0
+                        if required < best_needed[source]:
+                            best_needed[source] = required
+                            following[source] = required
+        if label_count + len(following) >= 500_000:
+            raise _TableBudgetReached
         self._turns += 1
         turns = self._turns
+        labels = self.labels
         for source, required in following.items():
-            labels.setdefault(source, []).append((-required, turns))
+            labels[source].append((-required, turns))
         self._label_count = label_count + len(following)
         self._layer = following
         if not following:
             self._incoming = None
+            self._refills = None
 
     def _first_affordable(self, state_id, fluid):
         # Negative fluid requirements increase with turns, allowing binary search.
-        labels = self.labels.get(state_id)
-        if self._layer and (labels is None or -labels[-1][0] > fluid):
+        best_needed = self._best_needed
+        if self._layer and best_needed[state_id] > fluid:
             t0 = perf_counter()
             deadline = t0 + self._budget_remaining
             try:
-                while self._layer and (labels is None or -labels[-1][0] > fluid):
+                while self._layer and best_needed[state_id] > fluid:
                     self._advance(deadline)
-                    labels = self.labels.get(state_id)
             finally:
                 self._budget_remaining -= perf_counter() - t0
-        if not labels:
+        if best_needed[state_id] > fluid:
             return math.inf
+        labels = self.labels[state_id]
         index = bisect_left(labels, (-fluid,))
         return labels[index][1] if index < len(labels) else math.inf
 
