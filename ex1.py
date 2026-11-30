@@ -321,17 +321,19 @@ def f(node, heuristic):
 
 def astar_search(problem, heuristic):
     """Return the goal node if found, None otherwise."""
-    # The counter breaks priority ties without comparing the states themselves.
+    # Break f-ties toward smaller h (deeper g), then higher web fluid, then FIFO.
     counter = itertools.count()
+    is_spiderman = isinstance(problem, SpiderManProblem)
     root = search.Node(problem.initial)
     h_root = heuristic(root)
     if h_root == math.inf:
         return None
-    open = [(root.path_cost + h_root, next(counter), root)]
+    root_tie = -root.state[1] if is_spiderman else 0
+    open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root)]
     best_g = {root.state: root.path_cost}
 
     while open:
-        _, _, sigma = heapq.heappop(open)
+        _, _, _, _, sigma = heapq.heappop(open)
         if sigma.path_cost > best_g[sigma.state]:
             continue
         if problem.goal_test(sigma.state):
@@ -345,6 +347,7 @@ def astar_search(problem, heuristic):
                 h_sigma_prime = heuristic(sigma_prime)
                 if h_sigma_prime < math.inf:
                     f_sigma_prime = g_prime + h_sigma_prime
-                    heapq.heappush(open, (f_sigma_prime, next(counter), sigma_prime))
+                    tie = -state_prime[1] if is_spiderman else 0
+                    heapq.heappush(open, (f_sigma_prime, h_sigma_prime, tie, next(counter), sigma_prime))
 
     return None
