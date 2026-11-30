@@ -326,33 +326,27 @@ class _FluidTable:
 
         variants = self.variants
         reach = problem.swing_range
-        reach_m1 = reach - 1
         timer_states = []
 
         def get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem):
             by_tile = variants.get(target)
             if by_tile is None:
-                sid = len(incoming)
-                variants[target] = {cache_index: {rem: sid}}
-                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
-                incoming.append([])
-                refills.append(None)
-                return sid
-            timers = by_tile.get(cache_index)
-            if timers is None:
-                sid = len(incoming)
-                by_tile[cache_index] = {rem: sid}
-                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
-                incoming.append([])
-                refills.append(None)
-                return sid
-            sid = timers.get(rem)
-            if sid is None:
-                sid = len(incoming)
-                timers[rem] = sid
-                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
-                incoming.append([])
-                refills.append(None)
+                timers = {}
+                variants[target] = {cache_index: timers}
+            else:
+                timers = by_tile.get(cache_index)
+                if timers is None:
+                    timers = {}
+                    by_tile[cache_index] = timers
+                else:
+                    sid = timers.get(rem)
+                    if sid is not None:
+                        return sid
+            sid = len(incoming)
+            timers[rem] = sid
+            timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
+            incoming.append([])
+            refills.append(None)
             return sid
 
         # Pass 1: precompute valid swings/metadata per tile and emit all free-state edges.
@@ -403,10 +397,23 @@ class _FluidTable:
                 for target_id, _, spend in swings:
                     incoming[target_id].append((sid, spend))
                 incoming[tile_id].append((sid, dmg))
+            elif remaining == 2:
+                # With next_rem == 1, only the cache tile itself keeps its cooldown timer.
+                for target_id, target, spend in swings:
+                    if target_id == cache_tile_id:
+                        dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, 1)
+                    else:
+                        dest = target_id
+                    incoming[dest].append((sid, spend))
+                wait_dest = (
+                    get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, 1)
+                    if tile_id == cache_tile_id
+                    else tile_id
+                )
+                incoming[wait_dest].append((sid, dmg))
             else:
                 next_rem = remaining - 1
-                # Track cooldown timers within at most 1 return swing from the cache.
-                ret_limit = 2 if next_rem > 2 else next_rem
+                # With next_rem >= 2, keep timer on cache_tile or any tile within 1 return swing.
                 for target_id, target, spend in swings:
                     if target_id == dest_id:
                         dest = target_id
@@ -414,32 +421,17 @@ class _FluidTable:
                         dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
                     else:
                         tr, tc = target
-                        dr = tr - cache_r
-                        if dr < 0:
-                            dr = -dr
-                        dc = tc - cache_c
-                        if dc < 0:
-                            dc = -dc
-                        if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= ret_limit:
-                            dest = target_id
-                        else:
+                        if (
+                            (tr == cache_r and -reach <= tc - cache_c <= reach)
+                            or (tc == cache_c and -reach <= tr - cache_r <= reach)
+                        ):
                             dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                        else:
+                            dest = target_id
                     incoming[dest].append((sid, spend))
 
-                if tile_id == cache_tile_id:
-                    wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
-                else:
-                    tr, tc = tile
-                    dr = tr - cache_r
-                    if dr < 0:
-                        dr = -dr
-                    dc = tc - cache_c
-                    if dc < 0:
-                        dc = -dc
-                    if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= ret_limit:
-                        wait_dest = tile_id
-                    else:
-                        wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                # Every tile in timer_states is already within 1 return swing of cache_tile.
+                wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
                 incoming[wait_dest].append((sid, dmg))
 
             edge_count += len(swings) + 1
