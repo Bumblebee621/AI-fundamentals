@@ -78,9 +78,23 @@ class SpiderManProblem(search.Problem):
             False,
         )
         super().__init__(initial_state)
+        self._table_tier = 1
         try:
-            self._fluid_table = _FluidTable(self, setup_deadline)
+            self._fluid_table = _FluidTable(self, setup_deadline, track_cooldowns=True)
         except _TableBudgetReached:
+            self._fallback_to_tier2()
+
+    def _fallback_to_tier2(self):
+        """Fall back from full cooldown table to 0-timer fluid table, or terrain BFS."""
+        if self._table_tier >= 2:
+            self._table_tier = 3
+            self._fluid_table = None
+            return
+        self._table_tier = 2
+        try:
+            self._fluid_table = _FluidTable(self, perf_counter() + 1.0, track_cooldowns=False)
+        except _TableBudgetReached:
+            self._table_tier = 3
             self._fluid_table = None
 
     @property
@@ -216,11 +230,11 @@ class SpiderManProblem(search.Problem):
         location, fluid, _, cooldowns, finished = node.state
         if finished:
             return 0
-        if self._fluid_table is not None:
+        while self._fluid_table is not None:
             try:
                 return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
             except _TableBudgetReached:
-                self._fluid_table = None
+                self._fallback_to_tier2()
         return self.min_swings_to_goal.get(location, math.inf) + 1
 
 
@@ -231,10 +245,10 @@ class _TableBudgetReached(Exception):
 class _FluidTable:
     """Minimum fluid needed to arrive within each turn count, remembering one cache."""
 
-    def __init__(self, problem, deadline):
+    def __init__(self, problem, deadline, track_cooldowns=True):
         self.free = {}
         self.variants = {}
-        self._incoming = self._reverse_edges(problem, deadline)
+        self._incoming = self._reverse_edges(problem, deadline, track_cooldowns)
         goal = self.free[problem.destination]
         self.labels = {goal: [(0, 0)]}
         self._layer = {goal: 0}
@@ -250,7 +264,7 @@ class _FluidTable:
         if perf_counter() >= deadline:
             raise _TableBudgetReached
 
-    def _reverse_edges(self, problem, deadline):
+    def _reverse_edges(self, problem, deadline, track_cooldowns=True):
         self._check_time(deadline)
         damage = {}
         for cycle in problem.villain_cycles.values():
@@ -297,22 +311,38 @@ class _FluidTable:
             if not (edge_count & 1023) and perf_counter() >= deadline:
                 raise _TableBudgetReached
 
-        # Refills discover timer states. The same loop visits each newly appended state.
-        for source, (tile, cache_tile, remaining) in enumerate(states):
-            if not (source & 255) and perf_counter() >= deadline:
-                raise _TableBudgetReached
-            if tile == problem.destination:
-                continue
-            for target, cost in problem.swing_costs[tile].items():
-                spend = cost + damage.get(target, 0)
-                if spend <= problem.max_web_fluid:
-                    add_edge(source, state_id(target, cache_tile, remaining - 1), spend)
-            if remaining:
-                add_edge(source, state_id(tile, cache_tile, remaining - 1), damage.get(tile, 0))
-            cache = problem.web_caches.get(tile)
-            if cache is not None and tile != cache_tile:
-                _, amount, cooldown = cache
-                add_edge(source, state_id(tile, tile, cooldown), damage.get(tile, 0), amount)
+        if track_cooldowns:
+            # Refills discover timer states. The same loop visits each newly appended state.
+            for source, (tile, cache_tile, remaining) in enumerate(states):
+                if not (source & 255) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                if tile == problem.destination:
+                    continue
+                for target, cost in problem.swing_costs[tile].items():
+                    spend = cost + damage.get(target, 0)
+                    if spend <= problem.max_web_fluid:
+                        add_edge(source, state_id(target, cache_tile, remaining - 1), spend)
+                if remaining:
+                    add_edge(source, state_id(tile, cache_tile, remaining - 1), damage.get(tile, 0))
+                cache = problem.web_caches.get(tile)
+                if cache is not None and tile != cache_tile:
+                    _, amount, cooldown = cache
+                    add_edge(source, state_id(tile, tile, cooldown), damage.get(tile, 0), amount)
+        else:
+            # 0-timer fluid-only relaxation: one state per tile, no cooldown variants.
+            for source, (tile, _, _) in enumerate(states):
+                if not (source & 255) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                if tile == problem.destination:
+                    continue
+                for target, cost in problem.swing_costs[tile].items():
+                    spend = cost + damage.get(target, 0)
+                    if spend <= problem.max_web_fluid:
+                        add_edge(source, self.free[target], spend)
+                cache = problem.web_caches.get(tile)
+                if cache is not None:
+                    _, amount, _ = cache
+                    add_edge(source, self.free[tile], damage.get(tile, 0), amount)
         return incoming
 
     def _advance(self, deadline):
