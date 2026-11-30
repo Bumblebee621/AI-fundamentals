@@ -4,6 +4,7 @@ import math
 import itertools
 import heapq
 from bisect import bisect_left
+from collections import deque
 from time import perf_counter
 
 
@@ -51,25 +52,7 @@ class SpiderManProblem(search.Problem):
                         costs[(target_row, target_column)] = distance + max(0, height_change)
                 self.swing_costs[location] = costs
 
-        # Reverse the directed swings that fit in a full tank.
-        reverse_swings = {location: [] for location in self.swing_costs}
-        for source, targets in self.swing_costs.items():
-            for target, cost in targets.items():
-                if cost <= self.max_web_fluid:
-                    reverse_swings[target].append(source)
-
-        # Each swing takes one turn, regardless of its fluid cost.
-        self.min_swings_to_goal = {self.destination: 0}
-        frontier = [(0, self.destination)]
-        while frontier:
-            swings, target = heapq.heappop(frontier)
-            if swings != self.min_swings_to_goal[target]:
-                continue
-            for source in reverse_swings[target]:
-                next_swings = swings + 1
-                if next_swings < self.min_swings_to_goal.get(source, math.inf):
-                    self.min_swings_to_goal[source] = next_swings
-                    heapq.heappush(frontier, (next_swings, source))
+        self._min_swings_to_goal = None
 
         self.villain_cycles: dict[str, tuple[tuple[int, int], ...]] = {}
         for name, patrol in initial["villains"].items():
@@ -98,6 +81,27 @@ class SpiderManProblem(search.Problem):
             self._fluid_table = _FluidTable(self, setup_deadline)
         except _TableBudgetReached:
             self._fluid_table = None
+
+    @property
+    def min_swings_to_goal(self):
+        """Lazily compute backward BFS swing distances only if needed as fallback."""
+        if self._min_swings_to_goal is None:
+            reverse_swings = {location: [] for location in self.swing_costs}
+            for source, targets in self.swing_costs.items():
+                for target, cost in targets.items():
+                    if cost <= self.max_web_fluid:
+                        reverse_swings[target].append(source)
+            distances = {self.destination: 0}
+            frontier = deque([self.destination])
+            while frontier:
+                target = frontier.popleft()
+                next_swings = distances[target] + 1
+                for source in reverse_swings[target]:
+                    if source not in distances:
+                        distances[source] = next_swings
+                        frontier.append(source)
+            self._min_swings_to_goal = distances
+        return self._min_swings_to_goal
 
     def get_villain_positions(self, turn: int) -> dict[str, tuple[int, int]]:
         """Return each villain's location after turn actions; turn 0 is the start."""
