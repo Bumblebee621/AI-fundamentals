@@ -1,5 +1,4 @@
 import search
-import random
 import math
 import itertools
 import heapq
@@ -85,9 +84,7 @@ class SpiderManProblem(search.Problem):
             # Walk back along the same path without repeating the endpoints.
             self.villain_cycles[name] = path + path[-2:0:-1]
         self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles.values()))
-        self.villain_positions_by_phase: dict[int, dict[str, tuple[int, int]]] = {}
         self._villain_damage_by_phase: dict[int, dict[tuple[int, int], int]] = {}
-        self.get_villain_positions(0)
 
         self.web_caches = {
             tuple(cache["location"]): (index, cache["refill_amount"], cache["cooldown"])
@@ -142,20 +139,6 @@ class SpiderManProblem(search.Problem):
                         frontier.append(source)
             self._min_swings_to_goal = distances
         return self._min_swings_to_goal
-
-    def get_villain_positions(self, turn: int) -> dict[str, tuple[int, int]]:
-        """Return each villain's location after turn actions; turn 0 is the start."""
-        if turn < 0:
-            raise ValueError("turn must be non-negative")
-        # Patrols repeat, so equivalent turns share one cached entry.
-        phase = turn % self.patrol_period
-        if phase not in self.villain_positions_by_phase:
-            self.villain_positions_by_phase[phase] = {
-                name: cycle[phase % len(cycle)]
-                for name, cycle in self.villain_cycles.items()
-            }
-        # Callers can inspect or modify the returned dictionary without changing the cache.
-        return self.villain_positions_by_phase[phase].copy()
 
     def _villain_damage_at_phase(self, phase: int) -> dict[tuple[int, int], int]:
         """Lazily cache total villain damage per tile for a given patrol phase."""
@@ -554,10 +537,6 @@ class _FluidTable:
 
 def create_spiderman_problem(game):
     return SpiderManProblem(game)
-
-def f(node, heuristic):
-    """Return the estimated total cost of a node."""
-    return node.path_cost + heuristic(node)
 
 
 def astar_search(problem, heuristic):
