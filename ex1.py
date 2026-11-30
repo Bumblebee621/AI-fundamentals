@@ -27,10 +27,18 @@ class SpiderManProblem(search.Problem):
         self.villain_damage = self.spiderman["villain_damage"]
 
         # The reachable swing destinations and their costs depend only on the map.
-        rows, columns = len(self.city_map), len(self.city_map[0])
-        directions = ((-1, 0), (1, 0), (0, -1), (0, 1))
-        self.swing_costs = {}
-        for row, tiles in enumerate(self.city_map):
+        city_map = self.city_map
+        heights = self.heights
+        swing_range = self.swing_range
+        rows = len(city_map)
+        columns = len(city_map[0])
+        last_row = rows - 1
+        last_col = columns - 1
+        swing_costs = {}
+        for row, tiles in enumerate(city_map):
+            row_heights = heights[row]
+            up_limit = swing_range if row >= swing_range else row
+            down_limit = swing_range if last_row - row >= swing_range else last_row - row
             for column, tile in enumerate(tiles):
                 if tile == "I":
                     continue
@@ -38,19 +46,36 @@ class SpiderManProblem(search.Problem):
                 if tile == "D":
                     self.destination = location
 
-                #Calculate the costs
+                h0 = row_heights[column]
                 costs = {}
-                for row_step, column_step in directions:
-                    for distance in range(1, self.swing_range + 1):
-                        target_row = row + distance * row_step
-                        target_column = column + distance * column_step
-                        if not (0 <= target_row < rows and 0 <= target_column < columns):
-                            break
-                        if self.city_map[target_row][target_column] == "I":
-                            break
-                        height_change = self.heights[target_row][target_column] - self.heights[row][column]
-                        costs[(target_row, target_column)] = distance + max(0, height_change)
-                self.swing_costs[location] = costs
+                for distance in range(1, up_limit + 1):
+                    tr = row - distance
+                    if city_map[tr][column] == "I":
+                        break
+                    h1 = heights[tr][column]
+                    costs[(tr, column)] = distance + (h1 - h0) if h1 > h0 else distance
+                for distance in range(1, down_limit + 1):
+                    tr = row + distance
+                    if city_map[tr][column] == "I":
+                        break
+                    h1 = heights[tr][column]
+                    costs[(tr, column)] = distance + (h1 - h0) if h1 > h0 else distance
+                left_limit = swing_range if column >= swing_range else column
+                for distance in range(1, left_limit + 1):
+                    tc = column - distance
+                    if tiles[tc] == "I":
+                        break
+                    h1 = row_heights[tc]
+                    costs[(row, tc)] = distance + (h1 - h0) if h1 > h0 else distance
+                right_limit = swing_range if last_col - column >= swing_range else last_col - column
+                for distance in range(1, right_limit + 1):
+                    tc = column + distance
+                    if tiles[tc] == "I":
+                        break
+                    h1 = row_heights[tc]
+                    costs[(row, tc)] = distance + (h1 - h0) if h1 > h0 else distance
+                swing_costs[location] = costs
+        self.swing_costs = swing_costs
 
         self._min_swings_to_goal = None
 
