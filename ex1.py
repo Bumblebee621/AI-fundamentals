@@ -322,7 +322,7 @@ class _FluidTable:
         if not track_cooldowns:
             # 0-timer fluid-only relaxation: one state per tile, no cooldown variants.
             for tile_id, tile in enumerate(tiles):
-                if not (tile_id & 255) and perf_counter() >= deadline:
+                if not (tile_id & 4095) and perf_counter() >= deadline:
                     raise _TableBudgetReached
                 if tile_id == dest_id:
                     continue
@@ -380,7 +380,7 @@ class _FluidTable:
         tile_damage = [0] * num_tiles
         tile_cache = [None] * num_tiles
         for tile_id, tile in enumerate(tiles):
-            if not (tile_id & 255) and perf_counter() >= deadline:
+            if not (tile_id & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
             if tile_id == dest_id:
                 continue
@@ -415,7 +415,7 @@ class _FluidTable:
 
         # Pass 2: expand discovered cooldown timer states (appended in place).
         for idx, (sid, tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
-            if not (idx & 255) and perf_counter() >= deadline:
+            if not (idx & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
             swings = tile_swings[tile_id]
             dmg = tile_damage[tile_id]
@@ -425,6 +425,8 @@ class _FluidTable:
                 incoming[tile_id].append((sid, dmg))
             else:
                 next_rem = remaining - 1
+                # Track cooldown timers within at most 1 return swing from the cache.
+                ret_limit = 2 if next_rem > 2 else next_rem
                 for target_id, target, spend in swings:
                     if target_id == dest_id:
                         dest = target_id
@@ -438,7 +440,7 @@ class _FluidTable:
                         dc = tc - cache_c
                         if dc < 0:
                             dc = -dc
-                        if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= next_rem:
+                        if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= ret_limit:
                             dest = target_id
                         else:
                             dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
@@ -454,7 +456,7 @@ class _FluidTable:
                     dc = tc - cache_c
                     if dc < 0:
                         dc = -dc
-                    if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= next_rem:
+                    if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= ret_limit:
                         wait_dest = tile_id
                     else:
                         wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
@@ -489,17 +491,8 @@ class _FluidTable:
         capacity = self._capacity
         label_count = self._label_count
         following = {}
-        ops = 0
         for target, needed in self._layer.items():
-            edges = incoming[target]
-            ops += len(edges)
-            if ops >= 1024:
-                ops = 0
-                if perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                if label_count + len(following) >= 500_000:
-                    raise _TableBudgetReached
-            for source, spend in edges:
+            for source, spend in incoming[target]:
                 required = needed + spend
                 if required < best_needed[source]:
                     best_needed[source] = required
