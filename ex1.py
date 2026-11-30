@@ -170,6 +170,40 @@ class SpiderManProblem(search.Problem):
             return None
         return (location, fluid, next_phase, tuple(next_cooldowns), False)
 
+    def _search_successors(self, state):
+        """Yield legal (action, next_state) pairs in a single pass for A*."""
+        location, fluid, patrol_phase, cooldowns, finished = state
+        if finished:
+            return
+
+        next_phase = (patrol_phase + 1) % self.patrol_period
+        damage_at_next = self._villain_damage_at_phase(next_phase)
+        if any(cooldowns):
+            dec_cooldowns = tuple(remaining - 1 if remaining > 0 else 0 for remaining in cooldowns)
+        else:
+            dec_cooldowns = cooldowns
+
+        for target, cost in self.swing_costs[location].items():
+            next_fluid = fluid - cost - damage_at_next.get(target, 0)
+            if next_fluid >= 0:
+                yield (("swing", target), (target, next_fluid, next_phase, dec_cooldowns, False))
+
+        location_damage = damage_at_next.get(location, 0)
+        wait_fluid = fluid - location_damage
+        if wait_fluid >= 0:
+            yield (("wait",), (location, wait_fluid, next_phase, dec_cooldowns, False))
+
+        cache = self.web_caches.get(location)
+        if cache is not None and cooldowns[cache[0]] == 0:
+            index, amount, cooldown = cache
+            refill_fluid = min(self.max_web_fluid, fluid + amount) - location_damage
+            if refill_fluid >= 0:
+                refill_cooldowns = dec_cooldowns[:index] + (cooldown,) + dec_cooldowns[index + 1:]
+                yield (("refill",), (location, refill_fluid, next_phase, refill_cooldowns, False))
+
+        if location == self.destination:
+            yield (("finish",), (location, fluid, patrol_phase, cooldowns, True))
+
     def goal_test(self, state):
         """Return True once Spider-Man has executed the finish action."""
         return state[-1]
@@ -334,7 +368,7 @@ def astar_search(problem, heuristic):
     """Return the goal node if found, None otherwise."""
     # Break f-ties toward smaller h (deeper g), then higher web fluid, then FIFO.
     counter = itertools.count()
-    is_spiderman = isinstance(problem, SpiderManProblem)
+    is_spiderman = type(problem) is SpiderManProblem
     root = search.Node(problem.initial)
     h_root = heuristic(root)
     if h_root == math.inf:
@@ -350,15 +384,26 @@ def astar_search(problem, heuristic):
         if problem.goal_test(sigma.state):
             return sigma # Return the goal node if found - not the path to the goal node.
 
-        for sigma_prime in sigma.expand(problem):
-            state_prime = sigma_prime.state
-            g_prime = sigma_prime.path_cost
-            if g_prime < best_g.get(state_prime, math.inf):
-                best_g[state_prime] = g_prime
-                h_sigma_prime = heuristic(sigma_prime)
-                if h_sigma_prime < math.inf:
-                    f_sigma_prime = g_prime + h_sigma_prime
-                    tie = -state_prime[1] if is_spiderman else 0
-                    heapq.heappush(open, (f_sigma_prime, h_sigma_prime, tie, next(counter), sigma_prime))
+        if is_spiderman:
+            g_prime = sigma.path_cost + 1
+            for action, state_prime in problem._search_successors(sigma.state):
+                if g_prime < best_g.get(state_prime, math.inf):
+                    best_g[state_prime] = g_prime
+                    sigma_prime = search.Node(state_prime, sigma, action, g_prime)
+                    h_sigma_prime = heuristic(sigma_prime)
+                    if h_sigma_prime < math.inf:
+                        heapq.heappush(
+                            open,
+                            (g_prime + h_sigma_prime, h_sigma_prime, -state_prime[1], next(counter), sigma_prime),
+                        )
+        else:
+            for sigma_prime in sigma.expand(problem):
+                state_prime = sigma_prime.state
+                g_prime = sigma_prime.path_cost
+                if g_prime < best_g.get(state_prime, math.inf):
+                    best_g[state_prime] = g_prime
+                    h_sigma_prime = heuristic(sigma_prime)
+                    if h_sigma_prime < math.inf:
+                        heapq.heappush(open, (g_prime + h_sigma_prime, h_sigma_prime, 0, next(counter), sigma_prime))
 
     return None
