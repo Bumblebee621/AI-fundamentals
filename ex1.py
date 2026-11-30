@@ -194,17 +194,14 @@ class _FluidTable:
         damage = {}
         for cycle in problem.villain_cycles.values():
             tile = cycle[0]
-            for position in cycle:
-                self._check_time(deadline)
-                if position != tile:
-                    break
-            else:
+            if all(position == tile for position in cycle):
                 damage[tile] = damage.get(tile, 0) + problem.villain_damage
 
         states = []
         incoming = []
-        for tile in problem.swing_costs:
-            self._check_time(deadline)
+        for idx, tile in enumerate(problem.swing_costs):
+            if not (idx & 1023):
+                self._check_time(deadline)
             self.free[tile] = len(states)
             states.append((tile, None, 0))
             incoming.append([])
@@ -236,14 +233,16 @@ class _FluidTable:
                 raise _TableBudgetReached
             incoming[target].append((source, spend, refill))
             edge_count += 1
+            if not (edge_count & 1023) and perf_counter() >= deadline:
+                raise _TableBudgetReached
 
         # Refills discover timer states. The same loop visits each newly appended state.
         for source, (tile, cache_tile, remaining) in enumerate(states):
-            self._check_time(deadline)
+            if not (source & 255) and perf_counter() >= deadline:
+                raise _TableBudgetReached
             if tile == problem.destination:
                 continue
             for target, cost in problem.swing_costs[tile].items():
-                self._check_time(deadline)
                 spend = cost + damage.get(target, 0)
                 if spend <= problem.max_web_fluid:
                     add_edge(source, state_id(target, cache_tile, remaining - 1), spend)
@@ -261,13 +260,20 @@ class _FluidTable:
         layer = {goal: 0}
         label_count = 1
         turns = 0
+        ops = 0
         while layer:
+            if perf_counter() >= deadline:
+                raise _TableBudgetReached
             turns += 1
             following = {}
             for target, needed in layer.items():
-                self._check_time(deadline)
-                for source, spend, refill in incoming[target]:
-                    self._check_time(deadline)
+                edges = incoming[target]
+                ops += len(edges)
+                if ops >= 1024:
+                    ops = 0
+                    if perf_counter() >= deadline:
+                        raise _TableBudgetReached
+                for source, spend, refill in edges:
                     # For a refill the tank cap applies before end-of-turn damage.
                     before_spending = needed + spend
                     if before_spending > capacity:
@@ -281,7 +287,6 @@ class _FluidTable:
                             raise _TableBudgetReached
                         following[source] = required
             for source, required in following.items():
-                self._check_time(deadline)
                 labels.setdefault(source, []).append((-required, turns))
             label_count += len(following)
             layer = following
