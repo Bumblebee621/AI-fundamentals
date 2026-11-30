@@ -61,6 +61,7 @@ class SpiderManProblem(search.Problem):
             self.villain_cycles[name] = path + path[-2:0:-1]
         self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles.values()))
         self.villain_positions_by_phase: dict[int, dict[str, tuple[int, int]]] = {}
+        self._villain_damage_by_phase: dict[int, dict[tuple[int, int], int]] = {}
         self.get_villain_positions(0)
 
         self.web_caches = {
@@ -117,6 +118,18 @@ class SpiderManProblem(search.Problem):
         # Callers can inspect or modify the returned dictionary without changing the cache.
         return self.villain_positions_by_phase[phase].copy()
 
+    def _villain_damage_at_phase(self, phase: int) -> dict[tuple[int, int], int]:
+        """Lazily cache total villain damage per tile for a given patrol phase."""
+        damage_map = self._villain_damage_by_phase.get(phase)
+        if damage_map is None:
+            damage_map = {}
+            dmg = self.villain_damage
+            for cycle in self.villain_cycles.values():
+                tile = cycle[phase % len(cycle)]
+                damage_map[tile] = damage_map.get(tile, 0) + dmg
+            self._villain_damage_by_phase[phase] = damage_map
+        return damage_map
+
     def actions(self, state: tuple[tuple[int, int], int, int, tuple[int, ...], bool]) -> list[tuple]:
         """Return the valid actions that can be executed in the given state."""
         location, _, _, cooldowns, finished = state
@@ -151,9 +164,7 @@ class SpiderManProblem(search.Problem):
             next_cooldowns[index] = cooldown
 
         next_phase = (patrol_phase + 1) % self.patrol_period
-        for villain_location in self.get_villain_positions(next_phase).values():
-            if villain_location == location:
-                fluid -= self.villain_damage
+        fluid -= self._villain_damage_at_phase(next_phase).get(location, 0)
 
         if fluid < 0:
             return None
