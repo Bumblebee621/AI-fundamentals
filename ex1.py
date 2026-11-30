@@ -171,14 +171,18 @@ class SpiderManProblem(search.Problem):
         return (location, fluid, next_phase, tuple(next_cooldowns), False)
 
     def _search_successors(self, state):
-        """Yield legal (action, next_state) pairs in a single pass for A*."""
+        """Yield non-dominated legal (action, next_state) pairs in a single pass for A*."""
         location, fluid, patrol_phase, cooldowns, finished = state
         if finished:
+            return
+        if location == self.destination:
+            yield (("finish",), (location, fluid, patrol_phase, cooldowns, True))
             return
 
         next_phase = (patrol_phase + 1) % self.patrol_period
         damage_at_next = self._villain_damage_at_phase(next_phase)
-        if any(cooldowns):
+        has_cooldown = any(cooldowns)
+        if has_cooldown:
             dec_cooldowns = tuple(remaining - 1 if remaining > 0 else 0 for remaining in cooldowns)
         else:
             dec_cooldowns = cooldowns
@@ -189,20 +193,19 @@ class SpiderManProblem(search.Problem):
                 yield (("swing", target), (target, next_fluid, next_phase, dec_cooldowns, False))
 
         location_damage = damage_at_next.get(location, 0)
-        wait_fluid = fluid - location_damage
-        if wait_fluid >= 0:
-            yield (("wait",), (location, wait_fluid, next_phase, dec_cooldowns, False))
+        if self.patrol_period > 1 or has_cooldown:
+            wait_fluid = fluid - location_damage
+            if wait_fluid >= 0:
+                yield (("wait",), (location, wait_fluid, next_phase, dec_cooldowns, False))
 
-        cache = self.web_caches.get(location)
-        if cache is not None and cooldowns[cache[0]] == 0:
-            index, amount, cooldown = cache
-            refill_fluid = min(self.max_web_fluid, fluid + amount) - location_damage
-            if refill_fluid >= 0:
-                refill_cooldowns = dec_cooldowns[:index] + (cooldown,) + dec_cooldowns[index + 1:]
-                yield (("refill",), (location, refill_fluid, next_phase, refill_cooldowns, False))
-
-        if location == self.destination:
-            yield (("finish",), (location, fluid, patrol_phase, cooldowns, True))
+        if fluid < self.max_web_fluid:
+            cache = self.web_caches.get(location)
+            if cache is not None and cooldowns[cache[0]] == 0:
+                index, amount, cooldown = cache
+                refill_fluid = min(self.max_web_fluid, fluid + amount) - location_damage
+                if refill_fluid >= 0:
+                    refill_cooldowns = dec_cooldowns[:index] + (cooldown,) + dec_cooldowns[index + 1:]
+                    yield (("refill",), (location, refill_fluid, next_phase, refill_cooldowns, False))
 
     def goal_test(self, state):
         """Return True once Spider-Man has executed the finish action."""
