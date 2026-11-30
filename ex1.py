@@ -315,22 +315,27 @@ def astar_search(problem, heuristic):
     # The counter breaks priority ties without comparing the states themselves.
     counter = itertools.count()
     root = search.Node(problem.initial)
-    open = [(f(root, heuristic), next(counter), root)]
-    closed = set()
-    distance = {}
+    h_root = heuristic(root)
+    if h_root == math.inf:
+        return None
+    open = [(root.path_cost + h_root, next(counter), root)]
+    best_g = {root.state: root.path_cost}
 
     while open:
         _, _, sigma = heapq.heappop(open)
-        if sigma.state not in closed or sigma.path_cost < distance[sigma.state]:
-            closed.add(sigma.state)
-            distance[sigma.state] = sigma.path_cost
-            if problem.goal_test(sigma.state):
-                return sigma # Return the goal node if found - not the path to the goal node.
+        if sigma.path_cost > best_g[sigma.state]:
+            continue
+        if problem.goal_test(sigma.state):
+            return sigma # Return the goal node if found - not the path to the goal node.
 
-            for sigma_prime in sigma.expand(problem):
+        for sigma_prime in sigma.expand(problem):
+            state_prime = sigma_prime.state
+            g_prime = sigma_prime.path_cost
+            if g_prime < best_g.get(state_prime, math.inf):
+                best_g[state_prime] = g_prime
                 h_sigma_prime = heuristic(sigma_prime)
                 if h_sigma_prime < math.inf:
-                    f_sigma_prime = sigma_prime.path_cost + h_sigma_prime
+                    f_sigma_prime = g_prime + h_sigma_prime
                     heapq.heappush(open, (f_sigma_prime, next(counter), sigma_prime))
 
     return None
