@@ -515,12 +515,16 @@ class _FluidTable:
         estimate = self._first_affordable(self.free[tile], fluid)
         if estimate == math.inf:
             return math.inf
-        for cache_index, timers in self.variants.get(tile, {}).items():
-            state_id = timers.get(cooldowns[cache_index])
-            if state_id is not None:
-                estimate = max(estimate, self._first_affordable(state_id, fluid))
-                if estimate == math.inf:
-                    return math.inf
+        by_tile = self.variants.get(tile)
+        if by_tile is not None:
+            for cache_index, timers in by_tile.items():
+                state_id = timers.get(cooldowns[cache_index])
+                if state_id is not None:
+                    alt = self._first_affordable(state_id, fluid)
+                    if alt > estimate:
+                        estimate = alt
+                        if estimate == math.inf:
+                            return math.inf
         return estimate
 
 
