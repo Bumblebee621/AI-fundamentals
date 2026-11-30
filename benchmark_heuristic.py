@@ -32,21 +32,22 @@ class FluidTable:
         self.refills = [[] for _ in states]
 
         def state_id(tile, origin, remaining):
-            if remaining <= 0:
+            if remaining <= 0 or tile == problem.destination:
                 return self.free[tile]
-            reach = problem.swing_range
-            dr, dc = abs(tile[0] - origin[0]), abs(tile[1] - origin[1])
-            earliest_return = (dr + reach - 1) // reach + (dc + reach - 1) // reach
-            if earliest_return >= remaining:
-                return self.free[tile]
-            variants = self.variants.setdefault(tile, {})
-            key = (problem.web_caches[origin][0], remaining)
-            if key not in variants:
-                variants[key] = len(states)
+            if tile != origin:
+                reach = problem.swing_range
+                dr, dc = abs(tile[0] - origin[0]), abs(tile[1] - origin[1])
+                earliest_return = (dr + reach - 1) // reach + (dc + reach - 1) // reach
+                if earliest_return >= remaining:
+                    return self.free[tile]
+            cache_index = problem.web_caches[origin][0]
+            timers = self.variants.setdefault(tile, {}).setdefault(cache_index, {})
+            if remaining not in timers:
+                timers[remaining] = len(states)
                 states.append((tile, origin, remaining))
                 self.incoming.append([])
                 self.refills.append([])
-            return variants[key]
+            return timers[remaining]
 
         # New IDs appended during this loop are processed in turn.
         goals = []
@@ -64,7 +65,7 @@ class FluidTable:
                 self.incoming[dest].append((source, damage.get(tile, 0)))
             cache = problem.web_caches.get(tile)
             if cache and origin != tile:
-                dest = state_id(tile, tile, min(5, cache[2]))
+                dest = state_id(tile, tile, cache[2])
                 self.refills[dest].append((source, cache[1], damage.get(tile, 0)))
 
         self.front = dict.fromkeys(goals, 0)
@@ -99,8 +100,9 @@ class FluidTable:
         if finished:
             return 0
         best = self.distance(self.free[tile], fluid)
-        for (index, remaining), variant in self.variants.get(tile, {}).items():
-            if remaining == min(5, cooldowns[index]):
+        for index, timers in self.variants.get(tile, {}).items():
+            variant = timers.get(cooldowns[index])
+            if variant is not None:
                 best = max(best, self.distance(variant, fluid))
         return best
 
@@ -146,6 +148,76 @@ def large_game(base):
                 spiderman=dict(base["spiderman"]))
 
 
+def mixed_large_game(blocks):
+    """Join a sequence of competitive maps west to east into one rectangular city."""
+    height = max(len(base["map"]) for base in blocks)
+    city = [[] for _ in range(height)]
+    heights = [[] for _ in range(height)]
+    villains, caches = {}, []
+    max_fluid = max(base["spiderman"]["max_web_fluid"] for base in blocks)
+    villain_damage = max(base["spiderman"]["villain_damage"] for base in blocks)
+    col_offset = 0
+
+    for copy, base in enumerate(blocks):
+        board = base["map"]
+        rows, cols = len(board), len(board[0])
+        flip = bool(copy % 2)
+
+        def place(tile, rows=rows, flip=flip, col_offset=col_offset):
+            row, col = tile
+            return (rows - 1 - row if flip else row, col_offset + col)
+
+        for row in range(height):
+            if row < rows:
+                source = rows - 1 - row if flip else row
+                city[row].extend("P" if tile == "D" else tile for tile in board[source])
+                heights[row].extend(base["heights"][source])
+            else:
+                city[row].extend(["I"] * cols)
+                heights[row].extend([0] * cols)
+
+        for name, route in base["villains"].items():
+            villains[f"{copy}-{name}"] = [place(tile) for tile in route]
+        for cache in base["web_caches"]:
+            caches.append(dict(cache, location=place(cache["location"])))
+
+        exit_tile = place((rows - 1, cols - 1))
+        col_offset += cols
+
+        if copy < len(blocks) - 1:
+            caches.append(dict(location=exit_tile, refill_amount=max_fluid, cooldown=1))
+            next_rows = len(blocks[copy + 1]["map"])
+            next_entry_row = next_rows - 1 if (copy + 1) % 2 else 0
+            lo, hi = sorted((exit_tile[0], next_entry_row))
+            for row in range(height):
+                city[row].append("P" if lo <= row <= hi else "I")
+                heights[row].append(0)
+            if lo < hi:
+                caches.append(dict(location=(next_entry_row, col_offset),
+                                   refill_amount=max_fluid, cooldown=1))
+            col_offset += 1
+        else:
+            city[exit_tile[0]][exit_tile[1]] = "D"
+
+    spiderman = dict(
+        blocks[0]["spiderman"],
+        max_web_fluid=max_fluid,
+        villain_damage=villain_damage,
+    )
+    return dict(map=city, heights=heights, villains=villains, web_caches=caches,
+                spiderman=spiderman)
+
+
+MIXED_LARGE_SPECS = (
+    ("L5", (0, 1, 0, 1)),          # C1-C2-C1-C2 (30x113)
+    ("L6", (1, 2, 1, 0)),          # C2-C3-C2-C1 (40x128)
+    ("L7", (0, 1, 2, 3)),          # C1-C2-C3-C4 (50x148)
+    ("L8", (3, 2, 1, 0)),          # C4-C3-C2-C1 (50x148)
+    ("L9", (2, 3, 2, 3)),          # C3-C4-C3-C4 (50x183)
+    ("L10", (3, 1, 2, 3, 0)),      # C4-C2-C3-C4-C1 (50x199)
+)
+
+
 def games(suite):
     if suite in ("regular", "all"):
         yield from ((f"N{i}", game) for i, game in enumerate(non_comp_problems, 1))
@@ -153,6 +225,8 @@ def games(suite):
         yield from ((f"C{i}", game) for i, game in enumerate(comp_problems, 1))
     if suite in ("large", "all"):
         yield from ((f"L{i}", large_game(game)) for i, game in enumerate(comp_problems, 1))
+        yield from ((name, mixed_large_game([comp_problems[i] for i in indices]))
+                    for name, indices in MIXED_LARGE_SPECS)
 
 
 def run_game(game, mode, connection, memory_mib):
