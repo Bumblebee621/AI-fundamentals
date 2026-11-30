@@ -17,18 +17,15 @@ class SpiderManProblem(search.Problem):
     def __init__(self, initial):
         """Build the static city data and the initial search state."""
         setup_deadline = perf_counter() + 2.0
-        self.city_map = tuple(tuple(row) for row in initial["map"])
-        self.heights = tuple(tuple(row) for row in initial["heights"])
-        self.spiderman = dict(initial["spiderman"])
-        self.spiderman["starting_location"] = tuple(self.spiderman["starting_location"])
-        self.swing_range = self.spiderman["swing_range"]
-        self.max_web_fluid = self.spiderman["max_web_fluid"]
-        self.villain_damage = self.spiderman["villain_damage"]
+        city_map = initial["map"]
+        heights = initial["heights"]
+        spiderman = initial["spiderman"]
+        swing_range = spiderman["swing_range"]
+        self.swing_range = swing_range
+        self.max_web_fluid = spiderman["max_web_fluid"]
+        self.villain_damage = spiderman["villain_damage"]
 
         # The reachable swing destinations and their costs depend only on the map.
-        city_map = self.city_map
-        heights = self.heights
-        swing_range = self.swing_range
         rows = len(city_map)
         columns = len(city_map[0])
         last_row = rows - 1
@@ -93,8 +90,8 @@ class SpiderManProblem(search.Problem):
 
         # State fields: location, web fluid, patrol phase, cache cooldowns, finished.
         initial_state = (
-            self.spiderman["starting_location"],
-            self.spiderman["starting_web_fluid"],
+            tuple(spiderman["starting_location"]),
+            spiderman["starting_web_fluid"],
             0,
             (0,) * len(self.web_caches),
             False,
