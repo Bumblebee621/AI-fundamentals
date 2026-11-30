@@ -272,92 +272,186 @@ class _FluidTable:
     def _reverse_edges(self, problem, deadline, track_cooldowns=True):
         self._check_time(deadline)
         damage = {}
+        villain_dmg = problem.villain_damage
         for cycle in problem.villain_cycles.values():
             tile = cycle[0]
             if all(position == tile for position in cycle):
-                damage[tile] = damage.get(tile, 0) + problem.villain_damage
+                damage[tile] = damage.get(tile, 0) + villain_dmg
 
-        states = []
-        incoming = []
-        refills = []
-        for idx, tile in enumerate(problem.swing_costs):
-            if not (idx & 1023):
-                self._check_time(deadline)
-            self.free[tile] = len(states)
-            states.append((tile, None, 0))
-            incoming.append([])
-            refills.append(None)
+        swing_costs = problem.swing_costs
+        capacity = problem.max_web_fluid
+        web_caches = problem.web_caches
+        destination = problem.destination
+        free = self.free
 
-        def state_id(tile, cache_tile, remaining):
-            if remaining <= 0 or tile == problem.destination:
-                return self.free[tile]
-            if tile != cache_tile:
-                reach = problem.swing_range
-                rows = abs(tile[0] - cache_tile[0])
-                cols = abs(tile[1] - cache_tile[1])
-                fastest_return = (rows + reach - 1) // reach + (cols + reach - 1) // reach
-                if fastest_return >= remaining:
-                    return self.free[tile]
+        tiles = list(swing_costs)
+        num_tiles = len(tiles)
+        for idx, tile in enumerate(tiles):
+            free[tile] = idx
+        dest_id = free[destination]
 
-            cache_index = problem.web_caches[cache_tile][0]
-            timers = self.variants.setdefault(tile, {}).setdefault(cache_index, {})
-            if remaining not in timers:
-                timers[remaining] = len(states)
-                states.append((tile, cache_tile, remaining))
-                incoming.append([])
-                refills.append(None)
-            return timers[remaining]
-
+        incoming = [[] for _ in range(num_tiles)]
+        refills = [None] * num_tiles
         edge_count = 0
 
-        def add_edge(source, target, spend, refill=0):
-            nonlocal edge_count
+        if not track_cooldowns:
+            # 0-timer fluid-only relaxation: one state per tile, no cooldown variants.
+            for tile_id, tile in enumerate(tiles):
+                if not (tile_id & 255) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                if tile_id == dest_id:
+                    continue
+                for target, cost in swing_costs[tile].items():
+                    spend = cost + damage.get(target, 0)
+                    if spend <= capacity:
+                        incoming[free[target]].append((tile_id, spend))
+                        edge_count += 1
+                cache = web_caches.get(tile)
+                if cache is not None:
+                    dmg = damage.get(tile, 0)
+                    bucket = refills[tile_id]
+                    if bucket is None:
+                        refills[tile_id] = [(tile_id, dmg, cache[1])]
+                    else:
+                        bucket.append((tile_id, dmg, cache[1]))
+                    edge_count += 1
+                if edge_count >= 1_000_000:
+                    raise _TableBudgetReached
+            return incoming, refills
+
+        variants = self.variants
+        reach = problem.swing_range
+        reach_m1 = reach - 1
+        timer_states = []
+
+        def get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem):
+            by_tile = variants.get(target)
+            if by_tile is None:
+                sid = len(incoming)
+                variants[target] = {cache_index: {rem: sid}}
+                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
+                incoming.append([])
+                refills.append(None)
+                return sid
+            timers = by_tile.get(cache_index)
+            if timers is None:
+                sid = len(incoming)
+                by_tile[cache_index] = {rem: sid}
+                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
+                incoming.append([])
+                refills.append(None)
+                return sid
+            sid = timers.get(rem)
+            if sid is None:
+                sid = len(incoming)
+                timers[rem] = sid
+                timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
+                incoming.append([])
+                refills.append(None)
+            return sid
+
+        # Pass 1: precompute valid swings/metadata per tile and emit all free-state edges.
+        tile_swings = [None] * num_tiles
+        tile_damage = [0] * num_tiles
+        tile_cache = [None] * num_tiles
+        for tile_id, tile in enumerate(tiles):
+            if not (tile_id & 255) and perf_counter() >= deadline:
+                raise _TableBudgetReached
+            if tile_id == dest_id:
+                continue
+            swings = []
+            for target, cost in swing_costs[tile].items():
+                spend = cost + damage.get(target, 0)
+                if spend <= capacity:
+                    target_id = free[target]
+                    swings.append((target_id, target, spend))
+                    incoming[target_id].append((tile_id, spend))
+            tile_swings[tile_id] = swings
+            edge_count += len(swings)
+
+            dmg = damage.get(tile, 0)
+            tile_damage[tile_id] = dmg
+            cache = web_caches.get(tile)
+            if cache is not None:
+                tile_cache[tile_id] = cache
+                cache_index, amount, cooldown = cache
+                if cooldown > 0:
+                    dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], cache_index, cooldown)
+                else:
+                    dest = tile_id
+                bucket = refills[dest]
+                if bucket is None:
+                    refills[dest] = [(tile_id, dmg, amount)]
+                else:
+                    bucket.append((tile_id, dmg, amount))
+                edge_count += 1
             if edge_count >= 1_000_000:
                 raise _TableBudgetReached
-            if refill:
-                bucket = refills[target]
-                if bucket is None:
-                    refills[target] = [(source, spend, refill)]
-                else:
-                    bucket.append((source, spend, refill))
+
+        # Pass 2: expand discovered cooldown timer states (appended in place).
+        for idx, (sid, tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
+            if not (idx & 255) and perf_counter() >= deadline:
+                raise _TableBudgetReached
+            swings = tile_swings[tile_id]
+            dmg = tile_damage[tile_id]
+            if remaining == 1:
+                for target_id, _, spend in swings:
+                    incoming[target_id].append((sid, spend))
+                incoming[tile_id].append((sid, dmg))
             else:
-                incoming[target].append((source, spend))
-            edge_count += 1
-            if not (edge_count & 1023) and perf_counter() >= deadline:
+                next_rem = remaining - 1
+                for target_id, target, spend in swings:
+                    if target_id == dest_id:
+                        dest = target_id
+                    elif target_id == cache_tile_id:
+                        dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                    else:
+                        tr, tc = target
+                        dr = tr - cache_r
+                        if dr < 0:
+                            dr = -dr
+                        dc = tc - cache_c
+                        if dc < 0:
+                            dc = -dc
+                        if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= next_rem:
+                            dest = target_id
+                        else:
+                            dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                    incoming[dest].append((sid, spend))
+
+                if tile_id == cache_tile_id:
+                    wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                else:
+                    tr, tc = tile
+                    dr = tr - cache_r
+                    if dr < 0:
+                        dr = -dr
+                    dc = tc - cache_c
+                    if dc < 0:
+                        dc = -dc
+                    if (dr + reach_m1) // reach + (dc + reach_m1) // reach >= next_rem:
+                        wait_dest = tile_id
+                    else:
+                        wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                incoming[wait_dest].append((sid, dmg))
+
+            edge_count += len(swings) + 1
+            cache = tile_cache[tile_id]
+            if cache is not None and tile_id != cache_tile_id:
+                new_index, amount, cooldown = cache
+                if cooldown > 0:
+                    dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], new_index, cooldown)
+                else:
+                    dest = tile_id
+                bucket = refills[dest]
+                if bucket is None:
+                    refills[dest] = [(sid, dmg, amount)]
+                else:
+                    bucket.append((sid, dmg, amount))
+                edge_count += 1
+            if edge_count >= 1_000_000:
                 raise _TableBudgetReached
 
-        if track_cooldowns:
-            # Refills discover timer states. The same loop visits each newly appended state.
-            for source, (tile, cache_tile, remaining) in enumerate(states):
-                if not (source & 255) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                if tile == problem.destination:
-                    continue
-                for target, cost in problem.swing_costs[tile].items():
-                    spend = cost + damage.get(target, 0)
-                    if spend <= problem.max_web_fluid:
-                        add_edge(source, state_id(target, cache_tile, remaining - 1), spend)
-                if remaining:
-                    add_edge(source, state_id(tile, cache_tile, remaining - 1), damage.get(tile, 0))
-                cache = problem.web_caches.get(tile)
-                if cache is not None and tile != cache_tile:
-                    _, amount, cooldown = cache
-                    add_edge(source, state_id(tile, tile, cooldown), damage.get(tile, 0), amount)
-        else:
-            # 0-timer fluid-only relaxation: one state per tile, no cooldown variants.
-            for source, (tile, _, _) in enumerate(states):
-                if not (source & 255) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                if tile == problem.destination:
-                    continue
-                for target, cost in problem.swing_costs[tile].items():
-                    spend = cost + damage.get(target, 0)
-                    if spend <= problem.max_web_fluid:
-                        add_edge(source, self.free[target], spend)
-                cache = problem.web_caches.get(tile)
-                if cache is not None:
-                    _, amount, _ = cache
-                    add_edge(source, self.free[tile], damage.get(tile, 0), amount)
         return incoming, refills
 
     def _advance(self, deadline):
