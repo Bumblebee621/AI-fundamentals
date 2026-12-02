@@ -349,50 +349,74 @@ class _FluidTable:
             refills.append(None)
             return sid
 
-        # Pass 1: precompute valid swings/metadata per tile and emit all free-state edges.
-        tile_swings = [None] * num_tiles
-        tile_damage = [0] * num_tiles
-        tile_cache = [None] * num_tiles
-        for tile_id, tile in enumerate(tiles):
-            if not (tile_id & 4095) and perf_counter() >= deadline:
-                raise _TableBudgetReached
-            if tile_id == dest_id:
+        # Pass 1: emit all free-state swing edges without precomputing swings for non-cache tiles.
+        if damage:
+            damage_get = damage.get
+            for tile_id, tile in enumerate(tiles):
+                if not (tile_id & 4095) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                if tile_id == dest_id:
+                    continue
+                for target, cost in swing_costs[tile].items():
+                    spend = cost + damage_get(target, 0)
+                    if spend <= capacity:
+                        incoming[free[target]].append((tile_id, spend))
+                        edge_count += 1
+                if edge_count >= 1_000_000:
+                    raise _TableBudgetReached
+        else:
+            for tile_id, tile in enumerate(tiles):
+                if not (tile_id & 4095) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                if tile_id == dest_id:
+                    continue
+                for target, cost in swing_costs[tile].items():
+                    if cost <= capacity:
+                        incoming[free[target]].append((tile_id, cost))
+                        edge_count += 1
+                if edge_count >= 1_000_000:
+                    raise _TableBudgetReached
+
+        # Emit free-state refill edges and seed Pass 2 cooldown states directly from web_caches.
+        for tile, (cache_index, amount, cooldown) in web_caches.items():
+            tile_id = free.get(tile)
+            if tile_id is None or tile_id == dest_id:
                 continue
-            swings = []
-            for target, cost in swing_costs[tile].items():
-                spend = cost + damage.get(target, 0)
-                if spend <= capacity:
-                    target_id = free[target]
-                    swings.append((target_id, target, spend))
-                    incoming[target_id].append((tile_id, spend))
-            tile_swings[tile_id] = swings
-            edge_count += len(swings)
+            dmg = damage.get(tile, 0) if damage else 0
+            if cooldown > 0:
+                dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], cache_index, cooldown)
+            else:
+                dest = tile_id
+            bucket = refills[dest]
+            if bucket is None:
+                refills[dest] = [(tile_id, dmg, amount)]
+            else:
+                bucket.append((tile_id, dmg, amount))
+            edge_count += 1
+        if edge_count >= 1_000_000:
+            raise _TableBudgetReached
 
-            dmg = damage.get(tile, 0)
-            tile_damage[tile_id] = dmg
-            cache = web_caches.get(tile)
-            if cache is not None:
-                tile_cache[tile_id] = cache
-                cache_index, amount, cooldown = cache
-                if cooldown > 0:
-                    dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], cache_index, cooldown)
-                else:
-                    dest = tile_id
-                bucket = refills[dest]
-                if bucket is None:
-                    refills[dest] = [(tile_id, dmg, amount)]
-                else:
-                    bucket.append((tile_id, dmg, amount))
-                edge_count += 1
-            if edge_count >= 1_000_000:
-                raise _TableBudgetReached
-
-        # Pass 2: expand discovered cooldown timer states (appended in place).
+        # Pass 2: expand discovered cooldown timer states (caching swings lazily per tile).
+        cached_swings = {}
         for idx, (sid, tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
             if not (idx & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
-            swings = tile_swings[tile_id]
-            dmg = tile_damage[tile_id]
+            swings = cached_swings.get(tile_id)
+            if swings is None:
+                if damage:
+                    swings = []
+                    for target, cost in swing_costs[tile].items():
+                        spend = cost + damage.get(target, 0)
+                        if spend <= capacity:
+                            swings.append((free[target], target, spend))
+                else:
+                    swings = [
+                        (free[target], target, cost)
+                        for target, cost in swing_costs[tile].items()
+                        if cost <= capacity
+                    ]
+                cached_swings[tile_id] = swings
+            dmg = damage.get(tile, 0) if damage else 0
             if remaining == 1:
                 for target_id, _, spend in swings:
                     incoming[target_id].append((sid, spend))
@@ -435,7 +459,7 @@ class _FluidTable:
                 incoming[wait_dest].append((sid, dmg))
 
             edge_count += len(swings) + 1
-            cache = tile_cache[tile_id]
+            cache = web_caches.get(tile)
             if cache is not None and tile_id != cache_tile_id:
                 new_index, amount, cooldown = cache
                 if cooldown > 0:
