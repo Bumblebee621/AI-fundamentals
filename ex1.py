@@ -30,15 +30,21 @@ class SpiderManProblem(search.Problem):
         columns = len(city_map[0])
         last_row = rows - 1
         last_col = columns - 1
+        # Share each coordinate across all swings that land on the same tile.
+        locations = [
+            [(r, c) if tile != "I" else None for c, tile in enumerate(tiles)]
+            for r, tiles in enumerate(city_map)
+        ]
         swing_costs = {}
         for row, tiles in enumerate(city_map):
             row_heights = heights[row]
+            row_locations = locations[row]
             up_limit = swing_range if row >= swing_range else row
             down_limit = swing_range if last_row - row >= swing_range else last_row - row
             for column, tile in enumerate(tiles):
                 if tile == "I":
                     continue
-                location = (row, column)
+                location = row_locations[column]
                 if tile == "D":
                     self.destination = location
 
@@ -46,30 +52,34 @@ class SpiderManProblem(search.Problem):
                 costs = {}
                 for distance in range(1, up_limit + 1):
                     tr = row - distance
-                    if city_map[tr][column] == "I":
+                    target = locations[tr][column]
+                    if target is None:
                         break
                     h1 = heights[tr][column]
-                    costs[(tr, column)] = distance + (h1 - h0) if h1 > h0 else distance
+                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
                 for distance in range(1, down_limit + 1):
                     tr = row + distance
-                    if city_map[tr][column] == "I":
+                    target = locations[tr][column]
+                    if target is None:
                         break
                     h1 = heights[tr][column]
-                    costs[(tr, column)] = distance + (h1 - h0) if h1 > h0 else distance
+                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
                 left_limit = swing_range if column >= swing_range else column
                 for distance in range(1, left_limit + 1):
                     tc = column - distance
-                    if tiles[tc] == "I":
+                    target = row_locations[tc]
+                    if target is None:
                         break
                     h1 = row_heights[tc]
-                    costs[(row, tc)] = distance + (h1 - h0) if h1 > h0 else distance
+                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
                 right_limit = swing_range if last_col - column >= swing_range else last_col - column
                 for distance in range(1, right_limit + 1):
                     tc = column + distance
-                    if tiles[tc] == "I":
+                    target = row_locations[tc]
+                    if target is None:
                         break
                     h1 = row_heights[tc]
-                    costs[(row, tc)] = distance + (h1 - h0) if h1 > h0 else distance
+                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
                 swing_costs[location] = costs
         self.swing_costs = swing_costs
 
