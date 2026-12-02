@@ -26,61 +26,40 @@ class SpiderManProblem(search.Problem):
         self.villain_damage = spiderman["villain_damage"]
 
         # The reachable swing destinations and their costs depend only on the map.
-        rows = len(city_map)
-        columns = len(city_map[0])
-        last_row = rows - 1
-        last_col = columns - 1
-        # Share each coordinate across all swings that land on the same tile.
-        locations = [
-            [(r, c) if tile != "I" else None for c, tile in enumerate(tiles)]
-            for r, tiles in enumerate(city_map)
-        ]
         swing_costs = {}
-        for row, tiles in enumerate(city_map):
-            row_heights = heights[row]
-            row_locations = locations[row]
-            up_limit = swing_range if row >= swing_range else row
-            down_limit = swing_range if last_row - row >= swing_range else last_row - row
-            for column, tile in enumerate(tiles):
+        terrain = []
+        for r, tiles in enumerate(city_map):
+            row = []
+            for c, tile in enumerate(tiles):
                 if tile == "I":
+                    row.append(None)
                     continue
-                location = row_locations[column]
+                location = (r, c)
                 if tile == "D":
                     self.destination = location
-
-                h0 = row_heights[column]
                 costs = {}
-                for distance in range(1, up_limit + 1):
-                    tr = row - distance
-                    target = locations[tr][column]
-                    if target is None:
-                        break
-                    h1 = heights[tr][column]
-                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
-                for distance in range(1, down_limit + 1):
-                    tr = row + distance
-                    target = locations[tr][column]
-                    if target is None:
-                        break
-                    h1 = heights[tr][column]
-                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
-                left_limit = swing_range if column >= swing_range else column
-                for distance in range(1, left_limit + 1):
-                    tc = column - distance
-                    target = row_locations[tc]
-                    if target is None:
-                        break
-                    h1 = row_heights[tc]
-                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
-                right_limit = swing_range if last_col - column >= swing_range else last_col - column
-                for distance in range(1, right_limit + 1):
-                    tc = column + distance
-                    target = row_locations[tc]
-                    if target is None:
-                        break
-                    h1 = row_heights[tc]
-                    costs[target] = distance + (h1 - h0) if h1 > h0 else distance
                 swing_costs[location] = costs
+                row.append((location, heights[r][c], costs))
+            terrain.append(row)
+
+        # Scan columns before rows to preserve up/down/left/right action order.
+        # Each open pair is seen once, when the later tile enters the window.
+        window_size = min(swing_range, max(len(terrain), len(terrain[0])))
+        for line in itertools.chain(zip(*terrain), terrain):
+            previous = deque(maxlen=window_size)
+            for current in line:
+                if current is None:
+                    previous.clear()
+                    continue
+                location, height, costs = current
+                for distance, (other, other_height, other_costs) in enumerate(reversed(previous), 1):
+                    if height > other_height:
+                        costs[other] = distance
+                        other_costs[location] = distance + (height - other_height)
+                    else:
+                        costs[other] = distance + (other_height - height)
+                        other_costs[location] = distance
+                previous.append(current)
         self.swing_costs = swing_costs
 
         self._min_swings_to_goal = None
@@ -305,7 +284,8 @@ class _FluidTable:
             free[tile] = idx
         dest_id = free[destination]
 
-        incoming = [[] for _ in range(num_tiles)]
+        # Each source has at most one swing or wait into a given target.
+        incoming = [{} for _ in range(num_tiles)]
         refills = [None] * num_tiles
         edge_count = 0
 
@@ -319,7 +299,7 @@ class _FluidTable:
                 for target, cost in swing_costs[tile].items():
                     spend = cost + damage.get(target, 0)
                     if spend <= capacity:
-                        incoming[free[target]].append((tile_id, spend))
+                        incoming[free[target]][tile_id] = spend
                         edge_count += 1
                 cache = web_caches.get(tile)
                 if cache is not None:
@@ -355,7 +335,7 @@ class _FluidTable:
             sid = len(incoming)
             timers[rem] = sid
             timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
-            incoming.append([])
+            incoming.append({})
             refills.append(None)
             return sid
 
@@ -370,7 +350,7 @@ class _FluidTable:
                 for target, cost in swing_costs[tile].items():
                     spend = cost + damage_get(target, 0)
                     if spend <= capacity:
-                        incoming[free[target]].append((tile_id, spend))
+                        incoming[free[target]][tile_id] = spend
                         edge_count += 1
                 if edge_count >= 1_000_000:
                     raise _TableBudgetReached
@@ -382,7 +362,7 @@ class _FluidTable:
                     continue
                 for target, cost in swing_costs[tile].items():
                     if cost <= capacity:
-                        incoming[free[target]].append((tile_id, cost))
+                        incoming[free[target]][tile_id] = cost
                         edge_count += 1
                 if edge_count >= 1_000_000:
                     raise _TableBudgetReached
@@ -429,8 +409,8 @@ class _FluidTable:
             dmg = damage.get(tile, 0) if damage else 0
             if remaining == 1:
                 for target_id, _, spend in swings:
-                    incoming[target_id].append((sid, spend))
-                incoming[tile_id].append((sid, dmg))
+                    incoming[target_id][sid] = spend
+                incoming[tile_id][sid] = dmg
             elif remaining == 2:
                 # With next_rem == 1, only the cache tile itself keeps its cooldown timer.
                 for target_id, target, spend in swings:
@@ -438,13 +418,13 @@ class _FluidTable:
                         dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, 1)
                     else:
                         dest = target_id
-                    incoming[dest].append((sid, spend))
+                    incoming[dest][sid] = spend
                 wait_dest = (
                     get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, 1)
                     if tile_id == cache_tile_id
                     else tile_id
                 )
-                incoming[wait_dest].append((sid, dmg))
+                incoming[wait_dest][sid] = dmg
             else:
                 next_rem = remaining - 1
                 # With next_rem >= 2, keep timer on cache_tile or any tile within 1 return swing.
@@ -462,11 +442,11 @@ class _FluidTable:
                             dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
                         else:
                             dest = target_id
-                    incoming[dest].append((sid, spend))
+                    incoming[dest][sid] = spend
 
                 # Every tile in timer_states is already within 1 return swing of cache_tile.
                 wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
-                incoming[wait_dest].append((sid, dmg))
+                incoming[wait_dest][sid] = dmg
 
             edge_count += len(swings) + 1
             cache = web_caches.get(tile)
@@ -498,7 +478,7 @@ class _FluidTable:
         label_count = self._label_count
         following = {}
         for target, needed in self._layer.items():
-            for source, spend in incoming[target]:
+            for source, spend in incoming[target].items():
                 required = needed + spend
                 if required < best_needed[source]:
                     best_needed[source] = required
