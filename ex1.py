@@ -121,7 +121,7 @@ class SpiderManProblem(search.Problem):
                 pass
             else:
                 self._fluid_table = None
-                self._cache_estimate = lru_cache(maxsize=65536)(planner.estimate)
+                self._cache_estimate = planner.estimate
                 return
 
         self._table_tier = 1
@@ -584,11 +584,15 @@ class _CachePlanner:
         terrain = _Terrain(problem, deadline)
         self.original_stride = problem._stride
         self.transposed_stride = terrain.stride if problem._cols > problem._rows else 0
+        t_stride = terrain.stride
+        t_rows = terrain.size // t_stride
         self.distances = []
         for cell in sites:
             if perf_counter() >= deadline:
                 raise _TableBudgetReached
             self.distances.append(terrain.distances(self.index(cell), deadline))
+        self._t_stride = t_stride
+
         # tail[i][f] is the remaining time immediately after refilling cache i with f fluid.
         self.tail = [[math.inf] * (capacity + 1) for _ in self.info]
         incoming = [[] for _ in self.info]
@@ -615,6 +619,30 @@ class _CachePlanner:
                 if need < lowest[i]:
                     heapq.heappush(queue, (turns + duration, need, i))
 
+        # Pre-bind live cache metadata per terrain row for fast O(nearby_caches) queries.
+        goal_start, goal_ground, goal_swings = self.distances[self.goal]
+        self._goal_start = goal_start
+        self._goal_len = len(goal_ground)
+        self._goal_ground = goal_ground
+        self._goal_swings = goal_swings
+        query_by_row = [[] for _ in range(t_rows)]
+        for j in range(self.goal):
+            if lowest[j] > capacity:
+                continue
+            start, ground, swings = self.distances[j]
+            g_len = len(ground)
+            if not g_len:
+                continue
+            r_lo = start // t_stride
+            r_hi = (start + g_len - 1) // t_stride
+            if r_hi >= t_rows:
+                r_hi = t_rows - 1
+            entry = (j, start, g_len, ground, swings, self.info[j][1], self.tail[j])
+            for r in range(r_lo, r_hi + 1):
+                query_by_row[r].append(entry)
+        self._query_by_row = query_by_row
+        self._cell_options = [None] * len(problem._grid_h)
+
     def index(self, cell):
         if self.transposed_stride:
             row, col = divmod(cell, self.original_stride)
@@ -634,19 +662,75 @@ class _CachePlanner:
         return options
 
     def estimate(self, cell, fluid, cooldowns):
-        best = math.inf
-        for j, spend, travel in self.links(cell):
-            if spend > fluid:
-                continue
-            if j == self.goal:
-                best = min(best, travel + 1)
+        cell_options = self._cell_options
+        cached = cell_options[cell]
+        if cached is None:
+            if self.transposed_stride:
+                row, col = divmod(cell, self.original_stride)
+                index = col * self.transposed_stride + row
+                t_row = col
             else:
-                post = min(self.capacity, fluid - spend + self.info[j][1])
-                for i, remaining in cooldowns:
-                    if i == j:
-                        travel = max(travel, remaining)
+                index = cell
+                t_row = cell // self._t_stride
+            g_pos = index - self._goal_start
+            if 0 <= g_pos < self._goal_len and self._goal_ground[g_pos]:
+                goal_spend = self._goal_ground[g_pos] - 1
+                goal_turns = self._goal_swings[g_pos]
+            else:
+                goal_spend = self.capacity + 1
+                goal_turns = math.inf
+            c_links = []
+            for j, start, g_len, ground, swings, refill, tail_j in self._query_by_row[t_row]:
+                pos = index - start
+                if 0 <= pos < g_len and ground[pos]:
+                    c_links.append((ground[pos] - 1, j, swings[pos], refill, tail_j))
+            if len(c_links) > 1:
+                c_links.sort()
+            cached = (goal_spend, goal_turns, tuple(c_links))
+            cell_options[cell] = cached
+
+        goal_spend, goal_turns, c_links = cached
+        best = goal_turns if goal_spend <= fluid else math.inf
+        cap = self.capacity
+        if not cooldowns:
+            for spend, _, travel_p1, refill, tail_j in c_links:
+                if spend > fluid:
+                    break
+                post = fluid - spend + refill
+                if post > cap:
+                    post = cap
+                cand = travel_p1 + tail_j[post]
+                if cand < best:
+                    best = cand
+        elif len(cooldowns) == 1:
+            cd_i, cd_rem = cooldowns[0]
+            cd_p1 = cd_rem + 1
+            for spend, j, travel_p1, refill, tail_j in c_links:
+                if spend > fluid:
+                    break
+                post = fluid - spend + refill
+                if post > cap:
+                    post = cap
+                t = cd_p1 if (j == cd_i and cd_p1 > travel_p1) else travel_p1
+                cand = t + tail_j[post]
+                if cand < best:
+                    best = cand
+        else:
+            for spend, j, travel_p1, refill, tail_j in c_links:
+                if spend > fluid:
+                    break
+                post = fluid - spend + refill
+                if post > cap:
+                    post = cap
+                t = travel_p1
+                for ci, rem in cooldowns:
+                    if ci == j:
+                        if rem + 1 > t:
+                            t = rem + 1
                         break
-                best = min(best, travel + 1 + self.tail[j][post])
+                cand = t + tail_j[post]
+                if cand < best:
+                    best = cand
         return best
 
 
@@ -1267,6 +1351,7 @@ def _astar_spiderman(problem):
     caches_by_cell = problem._caches_by_cell
     cell_swings = problem._cell_swings
     villain_dmg_at = problem._villain_damage_cell_at_phase
+    cache_est = problem._cache_estimate
     _bisect_left = bisect_left
     _inf = math.inf
     _tuple = tuple
@@ -1294,6 +1379,11 @@ def _astar_spiderman(problem):
 
         if ncell == dest_cell:
             h_val = 1
+            child_exact = True
+        elif cache_est is not None:
+            h_val = cache_est(ncell, nfluid, ncd)
+            if h_val == _inf:
+                return
             child_exact = True
         elif table is not None:
             if best_needed[ncell] > nfluid:
@@ -1448,6 +1538,11 @@ def _astar_spiderman(problem):
 
             if target_cell == dest_cell:
                 h_child = 1
+                child_exact = True
+            elif cache_est is not None:
+                h_child = cache_est(target_cell, next_fluid, dec_cd)
+                if h_child == _inf:
+                    continue
                 child_exact = True
             elif table is not None:
                 if best_needed[target_cell] > next_fluid:
