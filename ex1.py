@@ -25,36 +25,25 @@ class SpiderManProblem(search.Problem):
         self.max_web_fluid = spiderman["max_web_fluid"]
         self.villain_damage = spiderman["villain_damage"]
 
-        # Sentinel-padded flat height and compact passable-tile ID grids (-1 for walls/borders).
+        # Sentinel-padded flat height grid: -1 marks impassable tiles and borders.
         rows = len(city_map)
         cols = len(city_map[0])
         stride = cols + 1
-        grid_size = (rows + 1) * stride
-        grid_h = [-1] * grid_size
-        grid_id = [-1] * grid_size
+        grid_h = []
+        extend = grid_h.extend
         destination = None
-        dest_id = -1
-        num_passable = 0
         for r, (row_tiles, row_heights) in enumerate(zip(city_map, heights)):
-            base = r * stride
-            for c, (t, h) in enumerate(zip(row_tiles, row_heights)):
-                if t != "I":
-                    cell = base + c
-                    grid_h[cell] = h
-                    grid_id[cell] = num_passable
-                    if t == "D":
-                        destination = (r, c)
-                        dest_id = num_passable
-                    num_passable += 1
+            extend([h if t != "I" else -1 for t, h in zip(row_tiles, row_heights)])
+            grid_h.append(-1)
+            if destination is None and "D" in row_tiles:
+                destination = (r, row_tiles.index("D"))
+        extend([-1] * stride)
 
         self._rows = rows
         self._cols = cols
         self._stride = stride
         self._grid_h = grid_h
-        self._grid_id = grid_id
-        self._num_passable = num_passable
         self.destination = destination
-        self._dest_id = dest_id
         self._dest_cell = destination[0] * stride + destination[1]
         self._swing_cache: dict[tuple[int, int], tuple[tuple[tuple[int, int], int], ...]] = {}
         self._swing_costs_cache = None
@@ -312,16 +301,28 @@ class _FluidTable:
     """Minimum fluid needed to arrive within each turn count, remembering one cache."""
 
     def __init__(self, problem, deadline, track_cooldowns=True):
-        self._stride = problem._stride
-        self._grid_id = problem._grid_id
-        num_free = problem._num_passable
+        stride = problem._stride
+        num_free = problem._rows * stride
+        self._stride = stride
+        self._grid_h = problem._grid_h
+        self._num_free = num_free
+
+        reach = problem.swing_range
+        capacity = problem.max_web_fluid
+        reach_h = min(reach, problem._cols - 1, capacity)
+        reach_v = min(reach, problem._rows - 1, capacity)
+        self._tail_r = tuple((d, d) for d in range(2, reach_h + 1))
+        self._tail_l = tuple((-d, d) for d in range(2, reach_h + 1))
+        self._tail_d = tuple((d * stride, d) for d in range(2, reach_v + 1))
+        self._tail_u = tuple((-d * stride, d) for d in range(2, reach_v + 1))
+        self._has_swings = reach > 0 and capacity > 0
+
         self.variants = [None] * num_free
-        self._stationary_dmg, self._incoming, self._refills = self._reverse_edges(
+        self._stationary_dmg, self._incoming_extra, self._refill_items = self._build_extra_edges(
             problem, deadline, track_cooldowns
         )
-        num_states = len(self._incoming)
-        goal = problem._dest_id
-        capacity = problem.max_web_fluid
+        num_states = len(self._incoming_extra)
+        goal = problem._dest_cell
         self._capacity = capacity
         self._best_needed = [capacity + 1] * num_states
         self._best_needed[goal] = 0
@@ -339,15 +340,12 @@ class _FluidTable:
         if perf_counter() >= deadline:
             raise _TableBudgetReached
 
-    def _reverse_edges(self, problem, deadline, track_cooldowns=True):
+    def _build_extra_edges(self, problem, deadline, track_cooldowns=True):
         self._check_time(deadline)
-        rows = problem._rows
-        cols = problem._cols
         stride = self._stride
-        grid_h = problem._grid_h
-        grid_id = self._grid_id
-        num_free = problem._num_passable
-        dest_id = problem._dest_id
+        grid_h = self._grid_h
+        num_free = self._num_free
+        dest_id = problem._dest_cell
         capacity = problem.max_web_fluid
         reach = problem.swing_range
         villain_dmg = problem.villain_damage
@@ -358,177 +356,34 @@ class _FluidTable:
             if all(position == tile for position in cycle):
                 if dmg_by_state is None:
                     dmg_by_state = [0] * num_free
-                tid = grid_id[tile[0] * stride + tile[1]]
-                if tid >= 0:
-                    dmg_by_state[tid] += villain_dmg
+                dmg_by_state[tile[0] * stride + tile[1]] += villain_dmg
 
-        incoming = [{} for _ in range(num_free)]
-        refills = [None] * num_free
-        edge_count = 0
-
-        # Pass 1: build free-state reverse swing dicts directly from grid_h/grid_id in one pairwise scan.
-        r_eff = reach if reach <= capacity else capacity
-        if r_eff > 0:
-            no_climb_cap = r_eff + max(grid_h) <= capacity
-            # Horizontal scan
-            for r in range(rows):
-                if not (r & 63) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                base = r * stride
-                run_s = base
-                if no_climb_cap:
-                    for u_cell in range(base, base + cols):
-                        hu = grid_h[u_cell]
-                        if hu < 0:
-                            run_s = u_cell + 1
-                            continue
-                        uid = grid_id[u_cell]
-                        inc_u = incoming[uid]
-                        lo = u_cell - r_eff
-                        if lo < run_s:
-                            lo = run_s
-                        for v_cell in range(lo, u_cell):
-                            vid = grid_id[v_cell]
-                            hv = grid_h[v_cell]
-                            d = u_cell - v_cell
-                            if hu == hv:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d
-                            elif hu > hv:
-                                inc_u[vid] = d + hu - hv
-                                incoming[vid][uid] = d
-                            else:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d + hv - hu
-                        edge_count += 2 * (u_cell - lo)
-                else:
-                    for u_cell in range(base, base + cols):
-                        hu = grid_h[u_cell]
-                        if hu < 0:
-                            run_s = u_cell + 1
-                            continue
-                        uid = grid_id[u_cell]
-                        inc_u = incoming[uid]
-                        lo = u_cell - r_eff
-                        if lo < run_s:
-                            lo = run_s
-                        for v_cell in range(lo, u_cell):
-                            vid = grid_id[v_cell]
-                            hv = grid_h[v_cell]
-                            d = u_cell - v_cell
-                            if hu == hv:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d
-                                edge_count += 2
-                            elif hu > hv:
-                                c_vu = d + hu - hv
-                                if c_vu <= capacity:
-                                    inc_u[vid] = c_vu
-                                    edge_count += 1
-                                incoming[vid][uid] = d
-                                edge_count += 1
-                            else:
-                                inc_u[vid] = d
-                                edge_count += 1
-                                c_uv = d + hv - hu
-                                if c_uv <= capacity:
-                                    incoming[vid][uid] = c_uv
-                                    edge_count += 1
-                if edge_count >= 1_000_000:
-                    raise _TableBudgetReached
-
-            # Vertical scan
-            max_step = r_eff * stride
-            end_cell = rows * stride
-            for c in range(cols):
-                if not (c & 63) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                run_s = c
-                if no_climb_cap:
-                    for u_cell in range(c, end_cell, stride):
-                        hu = grid_h[u_cell]
-                        if hu < 0:
-                            run_s = u_cell + stride
-                            continue
-                        uid = grid_id[u_cell]
-                        inc_u = incoming[uid]
-                        lo = u_cell - max_step
-                        if lo < run_s:
-                            lo = run_s
-                        d = (u_cell - lo) // stride
-                        edge_count += 2 * d
-                        for v_cell in range(lo, u_cell, stride):
-                            vid = grid_id[v_cell]
-                            hv = grid_h[v_cell]
-                            if hu == hv:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d
-                            elif hu > hv:
-                                inc_u[vid] = d + hu - hv
-                                incoming[vid][uid] = d
-                            else:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d + hv - hu
-                            d -= 1
-                else:
-                    for u_cell in range(c, end_cell, stride):
-                        hu = grid_h[u_cell]
-                        if hu < 0:
-                            run_s = u_cell + stride
-                            continue
-                        uid = grid_id[u_cell]
-                        inc_u = incoming[uid]
-                        lo = u_cell - max_step
-                        if lo < run_s:
-                            lo = run_s
-                        d = (u_cell - lo) // stride
-                        for v_cell in range(lo, u_cell, stride):
-                            vid = grid_id[v_cell]
-                            hv = grid_h[v_cell]
-                            if hu == hv:
-                                inc_u[vid] = d
-                                incoming[vid][uid] = d
-                                edge_count += 2
-                            elif hu > hv:
-                                c_vu = d + hu - hv
-                                if c_vu <= capacity:
-                                    inc_u[vid] = c_vu
-                                    edge_count += 1
-                                incoming[vid][uid] = d
-                                edge_count += 1
-                            else:
-                                inc_u[vid] = d
-                                edge_count += 1
-                                c_uv = d + hv - hu
-                                if c_uv <= capacity:
-                                    incoming[vid][uid] = c_uv
-                                    edge_count += 1
-                            d -= 1
-                if edge_count >= 1_000_000:
-                    raise _TableBudgetReached
-
+        incoming_extra = [None] * num_free
+        refills = {}
         web_caches = problem.web_caches
+
         if not track_cooldowns:
             for (r, c), (_, amount, _) in web_caches.items():
-                tid = grid_id[r * stride + c]
-                if tid < 0 or tid == dest_id:
+                cell = r * stride + c
+                if grid_h[cell] < 0 or cell == dest_id:
                     continue
-                dmg = dmg_by_state[tid] if dmg_by_state is not None else 0
-                bucket = refills[tid]
+                dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
+                bucket = refills.get(cell)
                 if bucket is None:
-                    refills[tid] = [(tid, dmg, amount)]
+                    refills[cell] = [(cell, dmg, amount)]
                 else:
-                    bucket.append((tid, dmg, amount))
-            return dmg_by_state, incoming, refills
+                    bucket.append((cell, dmg, amount))
+            return dmg_by_state, incoming_extra, tuple(refills.items())
 
         variants = self.variants
         timer_states = []
+        edge_count = 0
 
-        def get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, rem):
-            by_tile = variants[target_id]
+        def get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, rem):
+            by_tile = variants[target_cell]
             if by_tile is None:
                 timers = {}
-                variants[target_id] = {cache_index: timers}
+                variants[target_cell] = {cache_index: timers}
             else:
                 timers = by_tile.get(cache_index)
                 if timers is None:
@@ -538,42 +393,47 @@ class _FluidTable:
                     sid = timers.get(rem)
                     if sid is not None:
                         return sid
-            sid = len(incoming)
+            sid = len(incoming_extra)
             timers[rem] = sid
-            timer_states.append((sid, target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, rem))
-            incoming.append({})
-            refills.append(None)
+            timer_states.append((sid, target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, rem))
+            incoming_extra.append([])
             if dmg_by_state is not None:
-                dmg_by_state.append(dmg_by_state[target_id])
+                dmg_by_state.append(dmg_by_state[target_cell])
             return sid
 
-        caches_by_id = {}
+        def add_extra(dest, src, cost):
+            bucket = incoming_extra[dest]
+            if bucket is None:
+                incoming_extra[dest] = [(src, cost)]
+            else:
+                bucket.append((src, cost))
+
+        caches_by_cell = {}
         for (r, c), info in web_caches.items():
             cell = r * stride + c
-            tid = grid_id[cell]
-            if tid < 0 or tid == dest_id:
+            if grid_h[cell] < 0 or cell == dest_id:
                 continue
-            caches_by_id[tid] = info
+            caches_by_cell[cell] = info
             cache_index, amount, cooldown = info
-            dmg = dmg_by_state[tid] if dmg_by_state is not None else 0
+            dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
             if cooldown > 0:
-                dest = get_variant(tid, cell, r, c, tid, r, c, cache_index, cooldown)
+                dest = get_variant(cell, r, c, cell, r, c, cache_index, cooldown)
             else:
-                dest = tid
-            bucket = refills[dest]
+                dest = cell
+            bucket = refills.get(dest)
             if bucket is None:
-                refills[dest] = [(tid, dmg, amount)]
+                refills[dest] = [(cell, dmg, amount)]
             else:
-                bucket.append((tid, dmg, amount))
+                bucket.append((cell, dmg, amount))
             edge_count += 1
 
-        # Pass 2: expand discovered cooldown timer states directly from grid_h/grid_id.
+        # Expand discovered cooldown timer states only; free-to-free swings use ray-cutoff on grid_h.
         cached_swings = {}
         dirs = ((-1, 0, -stride), (1, 0, stride), (0, -1, -1), (0, 1, 1))
-        for idx, (sid, tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
+        for idx, (sid, cell, r, c, cache_cell, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
             if not (idx & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
-            swings = cached_swings.get(tile_id)
+            swings = cached_swings.get(cell)
             if swings is None:
                 h0 = grid_h[cell]
                 swings = []
@@ -586,55 +446,55 @@ class _FluidTable:
                             break
                         cost = d + (hs - h0 if hs > h0 else 0)
                         if cost <= capacity:
-                            swings.append((grid_id[pos], pos, r + dr * d, c + dc * d, cost))
-                cached_swings[tile_id] = swings
+                            swings.append((pos, r + dr * d, c + dc * d, cost))
+                cached_swings[cell] = swings
 
             if remaining == 1:
-                for target_id, _, _, _, cost in swings:
-                    incoming[target_id][sid] = cost
-                incoming[tile_id][sid] = 0
+                for target_cell, _, _, cost in swings:
+                    add_extra(target_cell, sid, cost)
+                add_extra(cell, sid, 0)
             elif remaining == 2:
-                for target_id, target_cell, tr, tc, cost in swings:
-                    if target_id == cache_tile_id:
-                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, 1)
+                for target_cell, tr, tc, cost in swings:
+                    if target_cell == cache_cell:
+                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, 1)
                     else:
-                        dest = target_id
-                    incoming[dest][sid] = cost
+                        dest = target_cell
+                    add_extra(dest, sid, cost)
                 wait_dest = (
-                    get_variant(tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, 1)
-                    if tile_id == cache_tile_id
-                    else tile_id
+                    get_variant(cell, r, c, cache_cell, cache_r, cache_c, cache_index, 1)
+                    if cell == cache_cell
+                    else cell
                 )
-                incoming[wait_dest][sid] = 0
+                add_extra(wait_dest, sid, 0)
             else:
                 next_rem = remaining - 1
-                for target_id, target_cell, tr, tc, cost in swings:
-                    if target_id == dest_id:
-                        dest = target_id
-                    elif target_id == cache_tile_id:
-                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                for target_cell, tr, tc, cost in swings:
+                    if target_cell == dest_id:
+                        dest = target_cell
+                    elif target_cell == cache_cell:
+                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, next_rem)
                     elif (
                         (tr == cache_r and -reach <= tc - cache_c <= reach)
                         or (tc == cache_c and -reach <= tr - cache_r <= reach)
                     ):
-                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, next_rem)
                     else:
-                        dest = target_id
-                    incoming[dest][sid] = cost
+                        dest = target_cell
+                    add_extra(dest, sid, cost)
 
-                wait_dest = get_variant(tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
-                incoming[wait_dest][sid] = 0
+                wait_dest = get_variant(cell, r, c, cache_cell, cache_r, cache_c, cache_index, next_rem)
+                incoming_extra[wait_dest].append((sid, 0))
 
             edge_count += len(swings) + 1
-            cache = caches_by_id.get(tile_id)
-            if cache is not None and tile_id != cache_tile_id:
+            cache = caches_by_cell.get(cell)
+            if cache is not None and cell != cache_cell:
                 new_index, amount, cooldown = cache
-                dmg = dmg_by_state[tile_id] if dmg_by_state is not None else 0
+                dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
                 if cooldown > 0:
-                    dest = get_variant(tile_id, cell, r, c, tile_id, r, c, new_index, cooldown)
+                    dest = get_variant(cell, r, c, cell, r, c, new_index, cooldown)
                 else:
-                    dest = tile_id
-                bucket = refills[dest]
+                    dest = cell
+                bucket = refills.get(dest)
                 if bucket is None:
                     refills[dest] = [(sid, dmg, amount)]
                 else:
@@ -643,57 +503,319 @@ class _FluidTable:
             if edge_count >= 1_000_000:
                 raise _TableBudgetReached
 
-        return dmg_by_state, incoming, refills
+        return dmg_by_state, incoming_extra, tuple(refills.items())
 
     def _advance(self, deadline):
-        # Expand one backward turn layer; more turns help only if they reduce required fluid.
+        # Expand one backward turn layer using exact ray-cutoff on free tiles.
         if perf_counter() >= deadline:
             raise _TableBudgetReached
-        incoming = self._incoming
+        grid_h = self._grid_h
+        stride = self._stride
+        num_free = self._num_free
+        incoming_extra = self._incoming_extra
         dmg_by_state = self._stationary_dmg
-        refills = self._refills
         best_needed = self._best_needed
         capacity = self._capacity
         label_count = self._label_count
+        layer = self._layer
         following = {}
+
         if dmg_by_state is None:
-            for target, needed in self._layer.items():
-                for source, spend in incoming[target].items():
-                    required = needed + spend
-                    if required < best_needed[source]:
-                        best_needed[source] = required
-                        following[source] = required
-                refill_edges = refills[target]
-                if refill_edges is not None:
-                    for source, spend, refill in refill_edges:
-                        before_spending = needed + spend
-                        if before_spending <= capacity:
-                            required = before_spending - refill
-                            if required < 0:
-                                required = 0
-                            if required < best_needed[source]:
-                                best_needed[source] = required
-                                following[source] = required
-        else:
-            for target, needed in self._layer.items():
-                base = needed + dmg_by_state[target]
-                if base <= capacity:
-                    for source, spend in incoming[target].items():
-                        required = base + spend
+            tail_r = self._tail_r
+            tail_l = self._tail_l
+            tail_d = self._tail_d
+            tail_u = self._tail_u
+            has_swings = self._has_swings
+            for target, needed in layer.items():
+                if target < num_free and has_swings and needed < capacity:
+                    ht = grid_h[target]
+                    n1 = needed + 1
+                    # Right (+1)
+                    pos = target + 1
+                    hs = grid_h[pos]
+                    if hs >= 0:
+                        bn = best_needed[pos]
+                        if hs == ht:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = pos in following
+                        elif hs < ht:
+                            req = n1 + ht - hs
+                            if req < bn:
+                                best_needed[pos] = req
+                                following[pos] = req
+                                go = True
+                            else:
+                                go = not (bn <= n1 and pos not in following)
+                        else:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = not (bn + hs - ht <= n1 and pos not in following)
+                        if go:
+                            for off, d in tail_r:
+                                pos = target + off
+                                hs = grid_h[pos]
+                                if hs < 0:
+                                    break
+                                nd = needed + d
+                                bn = best_needed[pos]
+                                if hs == ht:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif pos not in following:
+                                        break
+                                elif hs < ht:
+                                    req = nd + ht - hs
+                                    if req < bn:
+                                        best_needed[pos] = req
+                                        following[pos] = req
+                                    elif bn <= nd and pos not in following:
+                                        break
+                                else:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif bn + hs - ht <= nd and pos not in following:
+                                        break
+                    # Left (-1)
+                    pos = target - 1
+                    hs = grid_h[pos]
+                    if hs >= 0:
+                        bn = best_needed[pos]
+                        if hs == ht:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = pos in following
+                        elif hs < ht:
+                            req = n1 + ht - hs
+                            if req < bn:
+                                best_needed[pos] = req
+                                following[pos] = req
+                                go = True
+                            else:
+                                go = not (bn <= n1 and pos not in following)
+                        else:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = not (bn + hs - ht <= n1 and pos not in following)
+                        if go:
+                            for off, d in tail_l:
+                                pos = target + off
+                                hs = grid_h[pos]
+                                if hs < 0:
+                                    break
+                                nd = needed + d
+                                bn = best_needed[pos]
+                                if hs == ht:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif pos not in following:
+                                        break
+                                elif hs < ht:
+                                    req = nd + ht - hs
+                                    if req < bn:
+                                        best_needed[pos] = req
+                                        following[pos] = req
+                                    elif bn <= nd and pos not in following:
+                                        break
+                                else:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif bn + hs - ht <= nd and pos not in following:
+                                        break
+                    # Down (+stride)
+                    pos = target + stride
+                    hs = grid_h[pos]
+                    if hs >= 0:
+                        bn = best_needed[pos]
+                        if hs == ht:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = pos in following
+                        elif hs < ht:
+                            req = n1 + ht - hs
+                            if req < bn:
+                                best_needed[pos] = req
+                                following[pos] = req
+                                go = True
+                            else:
+                                go = not (bn <= n1 and pos not in following)
+                        else:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = not (bn + hs - ht <= n1 and pos not in following)
+                        if go:
+                            for off, d in tail_d:
+                                pos = target + off
+                                hs = grid_h[pos]
+                                if hs < 0:
+                                    break
+                                nd = needed + d
+                                bn = best_needed[pos]
+                                if hs == ht:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif pos not in following:
+                                        break
+                                elif hs < ht:
+                                    req = nd + ht - hs
+                                    if req < bn:
+                                        best_needed[pos] = req
+                                        following[pos] = req
+                                    elif bn <= nd and pos not in following:
+                                        break
+                                else:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif bn + hs - ht <= nd and pos not in following:
+                                        break
+                    # Up (-stride)
+                    pos = target - stride
+                    hs = grid_h[pos]
+                    if hs >= 0:
+                        bn = best_needed[pos]
+                        if hs == ht:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = pos in following
+                        elif hs < ht:
+                            req = n1 + ht - hs
+                            if req < bn:
+                                best_needed[pos] = req
+                                following[pos] = req
+                                go = True
+                            else:
+                                go = not (bn <= n1 and pos not in following)
+                        else:
+                            if n1 < bn:
+                                best_needed[pos] = n1
+                                following[pos] = n1
+                                go = True
+                            else:
+                                go = not (bn + hs - ht <= n1 and pos not in following)
+                        if go:
+                            for off, d in tail_u:
+                                pos = target + off
+                                hs = grid_h[pos]
+                                if hs < 0:
+                                    break
+                                nd = needed + d
+                                bn = best_needed[pos]
+                                if hs == ht:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif pos not in following:
+                                        break
+                                elif hs < ht:
+                                    req = nd + ht - hs
+                                    if req < bn:
+                                        best_needed[pos] = req
+                                        following[pos] = req
+                                    elif bn <= nd and pos not in following:
+                                        break
+                                else:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif bn + hs - ht <= nd and pos not in following:
+                                        break
+                extra = incoming_extra[target]
+                if extra is not None:
+                    for source, spend in extra:
+                        required = needed + spend
                         if required < best_needed[source]:
                             best_needed[source] = required
                             following[source] = required
-                refill_edges = refills[target]
-                if refill_edges is not None:
-                    for source, spend, refill in refill_edges:
-                        before_spending = needed + spend
-                        if before_spending <= capacity:
-                            required = before_spending - refill
-                            if required < 0:
-                                required = 0
+        else:
+            dir_rays = (
+                ((1, 1),) + self._tail_r,
+                ((-1, 1),) + self._tail_l,
+                ((stride, 1),) + self._tail_d,
+                ((-stride, 1),) + self._tail_u,
+            )
+            has_swings = self._has_swings
+            for target, needed in layer.items():
+                base = needed + dmg_by_state[target]
+                if base <= capacity:
+                    if target < num_free and has_swings and base < capacity:
+                        ht = grid_h[target]
+                        for ray in dir_rays:
+                            for off, d in ray:
+                                pos = target + off
+                                hs = grid_h[pos]
+                                if hs < 0:
+                                    break
+                                nd = base + d
+                                bn = best_needed[pos]
+                                if hs == ht:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif dmg_by_state[pos] == 0 and pos not in following:
+                                        break
+                                elif hs < ht:
+                                    req = nd + ht - hs
+                                    if req < bn:
+                                        best_needed[pos] = req
+                                        following[pos] = req
+                                    elif bn <= nd and dmg_by_state[pos] == 0 and pos not in following:
+                                        break
+                                else:
+                                    if nd < bn:
+                                        best_needed[pos] = nd
+                                        following[pos] = nd
+                                    elif bn + hs - ht <= nd and dmg_by_state[pos] == 0 and pos not in following:
+                                        break
+                    extra = incoming_extra[target]
+                    if extra is not None:
+                        for source, spend in extra:
+                            required = base + spend
                             if required < best_needed[source]:
                                 best_needed[source] = required
                                 following[source] = required
+
+        layer_get = layer.get
+        for rtarget, refill_edges in self._refill_items:
+            needed = layer_get(rtarget)
+            if needed is not None:
+                for source, spend, refill in refill_edges:
+                    # For a refill the tank cap applies before end-of-turn damage.
+                    before_spending = needed + spend
+                    if before_spending <= capacity:
+                        required = before_spending - refill
+                        if required < 0:
+                            required = 0
+                        if required < best_needed[source]:
+                            best_needed[source] = required
+                            following[source] = required
+
         if label_count + len(following) >= 500_000:
             raise _TableBudgetReached
         self._turns += 1
@@ -704,8 +826,8 @@ class _FluidTable:
         self._label_count = label_count + len(following)
         self._layer = following
         if not following:
-            self._incoming = None
-            self._refills = None
+            self._incoming_extra = None
+            self._refill_items = ()
 
     def _first_affordable(self, state_id, fluid):
         # Negative fluid requirements increase with turns, allowing binary search.
@@ -725,11 +847,11 @@ class _FluidTable:
         return labels[index][1] if index < len(labels) else math.inf
 
     def travel_turns(self, tile, fluid, cooldowns):
-        tid = self._grid_id[tile[0] * self._stride + tile[1]]
-        estimate = self._first_affordable(tid, fluid)
+        cell = tile[0] * self._stride + tile[1]
+        estimate = self._first_affordable(cell, fluid)
         if estimate == math.inf:
             return math.inf
-        by_tile = self.variants[tid]
+        by_tile = self.variants[cell]
         if by_tile is not None:
             for cache_index, timers in by_tile.items():
                 state_id = timers.get(cooldowns[cache_index])
