@@ -50,16 +50,26 @@ class SpiderManProblem(search.Problem):
         self._min_swings_to_goal = None
 
         self.villain_cycles: dict[str, tuple[tuple[int, int], ...]] = {}
+        self._villain_cell_cycles: tuple[tuple[int, ...], ...] = ()
+        cell_cycles = []
         for name, patrol in initial["villains"].items():
             path = tuple(tuple(location) for location in patrol)
             # Walk back along the same path without repeating the endpoints.
-            self.villain_cycles[name] = path + path[-2:0:-1]
+            cycle = path + path[-2:0:-1]
+            self.villain_cycles[name] = cycle
+            cell_cycles.append(tuple(r * stride + c for r, c in cycle))
+        self._villain_cell_cycles = tuple(cell_cycles)
         self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles.values()))
         self._villain_damage_by_phase: dict[int, dict[tuple[int, int], int]] = {}
+        self._villain_damage_cell_by_phase: dict[int, dict[int, int]] = {}
+        self._cell_swing_cache: dict[int, tuple[tuple[int, int], ...]] = {}
 
         self.web_caches = {
             tuple(cache["location"]): (index, cache["refill_amount"], cache["cooldown"])
             for index, cache in enumerate(initial["web_caches"])
+        }
+        self._caches_by_cell = {
+            r * stride + c: info for (r, c), info in self.web_caches.items()
         }
 
         # State fields: location, web fluid, patrol phase, cache cooldowns, finished.
@@ -226,6 +236,54 @@ class SpiderManProblem(search.Problem):
                             frontier.append((pos, sr, sc, next_swings))
             self._min_swings_to_goal = distances
         return self._min_swings_to_goal
+
+    def _cell_swings(self, cell: int):
+        """Lazily compute and cache legal (target_cell, cost) swings from a flat cell ID."""
+        swings = self._cell_swing_cache.get(cell)
+        if swings is not None:
+            return swings
+        stride = self._stride
+        grid_h = self._grid_h
+        h0 = grid_h[cell]
+        reach = self.swing_range
+        result = []
+        for step in (-stride, stride, -1, 1):
+            pos = cell
+            for d in range(1, reach + 1):
+                pos += step
+                hs = grid_h[pos]
+                if hs < 0:
+                    break
+                result.append((pos, d + (hs - h0 if hs > h0 else 0)))
+        swings = tuple(result)
+        self._cell_swing_cache[cell] = swings
+        return swings
+
+    def _villain_damage_cell_at_phase(self, phase: int) -> dict[int, int]:
+        """Lazily cache total villain damage per flat cell ID for a given patrol phase."""
+        damage_map = self._villain_damage_cell_by_phase.get(phase)
+        if damage_map is None:
+            damage_map = {}
+            dmg = self.villain_damage
+            for cycle in self._villain_cell_cycles:
+                cell = cycle[phase % len(cycle)]
+                damage_map[cell] = damage_map.get(cell, 0) + dmg
+            self._villain_damage_cell_by_phase[phase] = damage_map
+        return damage_map
+
+    def _exact_h_cell(self, cell: int, fluid: int, active_cd: tuple[tuple[int, int], ...]):
+        """Compute exact admissible heuristic from flat cell ID and sparse active cooldowns."""
+        if cell == self._dest_cell:
+            return 1
+        if self._trivially_unsolvable:
+            return math.inf
+        while self._fluid_table is not None:
+            try:
+                return self._fluid_table.travel_turns_cell(cell, fluid, active_cd) + 1
+            except _TableBudgetReached:
+                self._fallback_to_tier2()
+        stride = self._stride
+        return self.min_swings_to_goal.get((cell // stride, cell % stride), math.inf) + 1
 
     def _villain_damage_at_phase(self, phase: int) -> dict[tuple[int, int], int]:
         """Lazily cache total villain damage per tile for a given patrol phase."""
@@ -896,6 +954,26 @@ class _FluidTable:
         index = bisect_left(labels, (-fluid,))
         return labels[index][1] if index < len(labels) else math.inf
 
+    def travel_turns_cell(self, cell, fluid, active_cd):
+        """Exact relaxed travel turns from flat cell ID and sparse active cooldowns."""
+        estimate = self._first_affordable(cell, fluid)
+        if estimate == math.inf:
+            return math.inf
+        if active_cd:
+            by_tile = self.variants[cell]
+            if by_tile is not None:
+                for cache_index, rem in active_cd:
+                    timers = by_tile.get(cache_index)
+                    if timers is not None:
+                        state_id = timers.get(rem)
+                        if state_id is not None:
+                            alt = self._first_affordable(state_id, fluid)
+                            if alt > estimate:
+                                estimate = alt
+                                if estimate == math.inf:
+                                    return math.inf
+        return estimate
+
     def travel_turns(self, tile, fluid, cooldowns):
         cell = tile[0] * self._stride + tile[1]
         estimate = self._first_affordable(cell, fluid)
@@ -913,111 +991,328 @@ class _FluidTable:
                             return math.inf
         return estimate
 
-    def travel_turns_nonblocking(self, tile, fluid, cooldowns):
-        """Return (turns_lower_bound, is_exact) without advancing the DP table."""
-        cell = tile[0] * self._stride + tile[1]
-        best_needed = self._best_needed
-        if best_needed[cell] > fluid:
-            if not self._layer:
-                return math.inf, True
-            return self._turns + 1, False
-        labels = self.labels[cell]
-        index = bisect_left(labels, (-fluid,))
-        estimate = labels[index][1] if index < len(labels) else math.inf
-        if estimate == math.inf:
-            return math.inf, True
-        by_tile = self.variants[cell]
-        if by_tile is not None:
-            for cache_index, timers in by_tile.items():
-                state_id = timers.get(cooldowns[cache_index])
-                if state_id is not None:
-                    if best_needed[state_id] > fluid:
-                        if not self._layer:
-                            return math.inf, True
-                        return self._turns + 1, False
-                    v_labels = self.labels[state_id]
-                    v_idx = bisect_left(v_labels, (-fluid,))
-                    alt = v_labels[v_idx][1] if v_idx < len(v_labels) else math.inf
-                    if alt > estimate:
-                        estimate = alt
-                        if estimate == math.inf:
-                            return math.inf, True
-        return estimate, True
-
 
 def create_spiderman_problem(game):
     return SpiderManProblem(game)
 
 
+def _astar_spiderman(problem):
+    """Fast specialized A* for SpiderManProblem with fluid dominance, sparse cooldowns,
+    flat cell IDs, deferred DP advances, and lazy search.Node path reconstruction."""
+    stride = problem._stride
+    dest_cell = problem._dest_cell
+    start_loc, start_fluid, _, _, _ = problem.initial
+    start_cell = start_loc[0] * stride + start_loc[1]
+
+    h_root = problem._exact_h_cell(start_cell, start_fluid, ())
+    if h_root == math.inf:
+        return None
+
+    # back[nid] = (parent_nid, action_code): >=0 swing target_cell, -1 wait, -2 refill
+    back = [(-1, -1)]
+    open_heap = [(h_root, h_root, -start_fluid, 0, start_cell, 0, (), True)]
+    dom = {(start_cell, 0, ()): (0, start_fluid)}
+    dom_get = dom.get
+
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    patrol_period = problem.patrol_period
+    has_villains = bool(problem._villain_cell_cycles)
+    max_web_fluid = problem.max_web_fluid
+    caches_by_cell = problem._caches_by_cell
+    cell_swings = problem._cell_swings
+    villain_dmg_at = problem._villain_damage_cell_at_phase
+    _bisect_left = bisect_left
+    _inf = math.inf
+    _tuple = tuple
+
+    def push_candidate(ncell, nfluid, nphase, ncd, g_prime, parent_nid, action_code, table, best_needed, labels, variants):
+        dom_key = (ncell, nphase, ncd)
+        entry = dom_get(dom_key)
+        if entry is None:
+            dom[dom_key] = (g_prime, nfluid)
+        elif type(entry) is _tuple:
+            eg, ef = entry
+            if eg <= g_prime and ef >= nfluid:
+                return
+            if g_prime <= eg and nfluid >= ef:
+                dom[dom_key] = (g_prime, nfluid)
+            else:
+                dom[dom_key] = [(eg, ef), (g_prime, nfluid)]
+        else:
+            for eg, ef in entry:
+                if eg <= g_prime and ef >= nfluid:
+                    return
+            new_entry = [pair for pair in entry if not (g_prime <= pair[0] and nfluid >= pair[1])]
+            new_entry.append((g_prime, nfluid))
+            dom[dom_key] = new_entry[0] if len(new_entry) == 1 else new_entry
+
+        if ncell == dest_cell:
+            h_val = 1
+            child_exact = True
+        elif table is not None:
+            if best_needed[ncell] > nfluid:
+                if not table._layer:
+                    return
+                h_val = table._turns + 2
+                child_exact = False
+            else:
+                neg_nf = -nfluid
+                lbls = labels[ncell]
+                if lbls[0][0] >= neg_nf:
+                    est = lbls[0][1]
+                else:
+                    idx = _bisect_left(lbls, (neg_nf,))
+                    est = lbls[idx][1] if idx < len(lbls) else _inf
+                if est == _inf:
+                    return
+                child_exact = True
+                if ncd:
+                    by_tile = variants[ncell]
+                    if by_tile is not None:
+                        for ci, rem in ncd:
+                            timers = by_tile.get(ci)
+                            if timers is not None:
+                                sid = timers.get(rem)
+                                if sid is not None:
+                                    if best_needed[sid] > nfluid:
+                                        if not table._layer:
+                                            return
+                                        est = table._turns + 1
+                                        child_exact = False
+                                        break
+                                    vl = labels[sid]
+                                    if vl[0][0] >= neg_nf:
+                                        alt = vl[0][1]
+                                    else:
+                                        vi = _bisect_left(vl, (neg_nf,))
+                                        alt = vl[vi][1] if vi < len(vl) else _inf
+                                    if alt > est:
+                                        est = alt
+                                        if est == _inf:
+                                            return
+                h_val = est + 1
+        else:
+            h_val = problem._exact_h_cell(ncell, nfluid, ncd)
+            if h_val == _inf:
+                return
+            child_exact = True
+
+        nid = len(back)
+        back.append((parent_nid, action_code))
+        heappush(open_heap, (g_prime + h_val, h_val, -nfluid, nid, ncell, nphase, ncd, child_exact))
+
+    while open_heap:
+        f_val, h_val, neg_fl, nid, cell, phase, active_cd, is_exact = heappop(open_heap)
+        fluid = -neg_fl
+        g = f_val - h_val
+
+        entry = dom[(cell, phase, active_cd)]
+        if type(entry) is _tuple:
+            eg, ef = entry
+            if eg <= g and ef >= fluid and (eg < g or ef > fluid):
+                continue
+        else:
+            stale = False
+            for eg, ef in entry:
+                if eg <= g and ef >= fluid and (eg < g or ef > fluid):
+                    stale = True
+                    break
+            if stale:
+                continue
+
+        if not is_exact:
+            h_new = problem._exact_h_cell(cell, fluid, active_cd)
+            if h_new == _inf:
+                continue
+            if h_new > h_val:
+                heappush(open_heap, (g + h_new, h_new, neg_fl, nid, cell, phase, active_cd, True))
+                continue
+
+        if cell == dest_cell:
+            # Reconstruct search.Node chain along the winning path without re-simulating villains.
+            rev_actions = [("finish",)]
+            cur = nid
+            while cur > 0:
+                prev, code = back[cur]
+                if code >= 0:
+                    rev_actions.append(("swing", (code // stride, code % stride)))
+                elif code == -1:
+                    rev_actions.append(("wait",))
+                else:
+                    rev_actions.append(("refill",))
+                cur = prev
+            rev_actions.reverse()
+            dense_cd = [0] * len(problem.web_caches)
+            for ci, rem in active_cd:
+                dense_cd[ci] = rem
+            goal_state = (problem.destination, fluid, phase, tuple(dense_cd), True)
+            node = search.Node(problem.initial)
+            last_idx = len(rev_actions) - 1
+            for idx, act in enumerate(rev_actions):
+                node = search.Node(goal_state if idx == last_idx else None, node, act, idx + 1)
+            return node
+
+        g_prime = g + 1
+        next_phase = (phase + 1) % patrol_period if patrol_period > 1 else 0
+        if active_cd:
+            if len(active_cd) == 1:
+                ci0, rem0 = active_cd[0]
+                dec_cd = ((ci0, rem0 - 1),) if rem0 > 1 else ()
+            else:
+                dec_cd = tuple((ci, rem - 1) for ci, rem in active_cd if rem > 1)
+        else:
+            dec_cd = ()
+
+        table = problem._fluid_table
+        if table is not None:
+            best_needed = table._best_needed
+            labels = table.labels
+            variants = table.variants
+        else:
+            best_needed = labels = variants = None
+
+        dmg_get = villain_dmg_at(next_phase).get if has_villains else None
+        for target_cell, cost in cell_swings(cell):
+            next_fluid = fluid - cost - dmg_get(target_cell, 0) if dmg_get is not None else fluid - cost
+            if next_fluid < 0:
+                continue
+            dom_key = (target_cell, next_phase, dec_cd)
+            entry = dom_get(dom_key)
+            if entry is None:
+                dom[dom_key] = (g_prime, next_fluid)
+            elif type(entry) is _tuple:
+                eg, ef = entry
+                if eg <= g_prime and ef >= next_fluid:
+                    continue
+                if g_prime <= eg and next_fluid >= ef:
+                    dom[dom_key] = (g_prime, next_fluid)
+                else:
+                    dom[dom_key] = [(eg, ef), (g_prime, next_fluid)]
+            else:
+                dominated = False
+                for eg, ef in entry:
+                    if eg <= g_prime and ef >= next_fluid:
+                        dominated = True
+                        break
+                if dominated:
+                    continue
+                new_entry = [pair for pair in entry if not (g_prime <= pair[0] and next_fluid >= pair[1])]
+                new_entry.append((g_prime, next_fluid))
+                dom[dom_key] = new_entry[0] if len(new_entry) == 1 else new_entry
+
+            if target_cell == dest_cell:
+                h_child = 1
+                child_exact = True
+            elif table is not None:
+                if best_needed[target_cell] > next_fluid:
+                    if not table._layer:
+                        continue
+                    h_child = table._turns + 2
+                    child_exact = False
+                else:
+                    neg_nf = -next_fluid
+                    lbls = labels[target_cell]
+                    if lbls[0][0] >= neg_nf:
+                        est = lbls[0][1]
+                    else:
+                        idx = _bisect_left(lbls, (neg_nf,))
+                        est = lbls[idx][1] if idx < len(lbls) else _inf
+                    if est == _inf:
+                        continue
+                    child_exact = True
+                    if dec_cd:
+                        by_tile = variants[target_cell]
+                        if by_tile is not None:
+                            for ci, rem in dec_cd:
+                                timers = by_tile.get(ci)
+                                if timers is not None:
+                                    sid = timers.get(rem)
+                                    if sid is not None:
+                                        if best_needed[sid] > next_fluid:
+                                            if not table._layer:
+                                                est = _inf
+                                                break
+                                            est = table._turns + 1
+                                            child_exact = False
+                                            break
+                                        vl = labels[sid]
+                                        if vl[0][0] >= neg_nf:
+                                            alt = vl[0][1]
+                                        else:
+                                            vi = _bisect_left(vl, (neg_nf,))
+                                            alt = vl[vi][1] if vi < len(vl) else _inf
+                                        if alt > est:
+                                            est = alt
+                                            if est == _inf:
+                                                break
+                            if est == _inf:
+                                continue
+                    h_child = est + 1
+            else:
+                h_child = problem._exact_h_cell(target_cell, next_fluid, dec_cd)
+                if h_child == _inf:
+                    continue
+                child_exact = True
+
+            child_nid = len(back)
+            back.append((nid, target_cell))
+            heappush(open_heap, (g_prime + h_child, h_child, -next_fluid, child_nid, target_cell, next_phase, dec_cd, child_exact))
+
+        loc_dmg = dmg_get(cell, 0) if dmg_get is not None else 0
+
+        if patrol_period > 1 or active_cd:
+            wait_fluid = fluid - loc_dmg
+            if wait_fluid >= 0:
+                push_candidate(
+                    cell, wait_fluid, next_phase, dec_cd,
+                    g_prime, nid, -1, table, best_needed, labels, variants,
+                )
+
+        if fluid < max_web_fluid:
+            cache = caches_by_cell.get(cell)
+            if cache is not None:
+                cidx, amount, cooldown = cache
+                if not active_cd or (len(active_cd) == 1 and active_cd[0][0] != cidx) or all(ci != cidx for ci, _ in active_cd):
+                    refill_fluid = (fluid + amount if fluid + amount < max_web_fluid else max_web_fluid) - loc_dmg
+                    if refill_fluid >= 0:
+                        if cooldown == 0:
+                            refill_cd = dec_cd
+                        elif not dec_cd:
+                            refill_cd = ((cidx, cooldown),)
+                        elif len(dec_cd) == 1:
+                            refill_cd = (
+                                ((cidx, cooldown), dec_cd[0])
+                                if cidx < dec_cd[0][0]
+                                else (dec_cd[0], (cidx, cooldown))
+                            )
+                        else:
+                            refill_cd = tuple(sorted(dec_cd + ((cidx, cooldown),)))
+                        push_candidate(
+                            cell, refill_fluid, next_phase, refill_cd,
+                            g_prime, nid, -2, table, best_needed, labels, variants,
+                        )
+
+    return None
+
+
 def astar_search(problem, heuristic):
     """Return the goal node if found, None otherwise."""
-    # Break f-ties toward smaller h (deeper g), then higher web fluid, then FIFO.
-    counter = itertools.count()
     is_spiderman = type(problem) is SpiderManProblem
-    use_deferred = (
+    if (
         is_spiderman
         and getattr(heuristic, "__self__", None) is problem
         and getattr(heuristic, "__func__", None) is SpiderManProblem.h
-    )
+    ):
+        return _astar_spiderman(problem)
+
+    # Generic fallback for custom heuristics or non-SpiderMan Problem subclasses.
+    counter = itertools.count()
     root = search.Node(problem.initial)
     h_root = heuristic(root)
     if h_root == math.inf:
         return None
     root_tie = -root.state[1] if is_spiderman else 0
-
-    if use_deferred:
-        open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root, True)]
-        best_g = {root.state: root.path_cost}
-        destination = problem.destination
-
-        while open:
-            _, h_val, _, _, sigma, is_exact = heapq.heappop(open)
-            if sigma.path_cost > best_g[sigma.state]:
-                continue
-            if not is_exact:
-                h_new = problem.h(sigma)
-                if h_new == math.inf:
-                    continue
-                if h_new > h_val:
-                    heapq.heappush(
-                        open,
-                        (sigma.path_cost + h_new, h_new, -sigma.state[1], next(counter), sigma, True),
-                    )
-                    continue
-            if sigma.state[-1]:
-                return sigma
-
-            g_prime = sigma.path_cost + 1
-            table = problem._fluid_table
-            for action, state_prime in problem._search_successors(sigma.state):
-                if g_prime < best_g.get(state_prime, math.inf):
-                    best_g[state_prime] = g_prime
-                    sigma_prime = search.Node(state_prime, sigma, action, g_prime)
-                    if state_prime[-1]:
-                        h_sigma_prime, child_exact = 0, True
-                    elif state_prime[0] == destination:
-                        h_sigma_prime, child_exact = 1, True
-                    elif table is not None:
-                        est, child_exact = table.travel_turns_nonblocking(
-                            state_prime[0], state_prime[1], state_prime[3]
-                        )
-                        h_sigma_prime = est + 1 if est < math.inf else math.inf
-                    else:
-                        h_sigma_prime, child_exact = problem.h(sigma_prime), True
-                    if h_sigma_prime < math.inf:
-                        heapq.heappush(
-                            open,
-                            (
-                                g_prime + h_sigma_prime,
-                                h_sigma_prime,
-                                -state_prime[1],
-                                next(counter),
-                                sigma_prime,
-                                child_exact,
-                            ),
-                        )
-        return None
-
     open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root)]
     best_g = {root.state: root.path_cost}
 
