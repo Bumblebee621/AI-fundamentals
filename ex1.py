@@ -3,6 +3,7 @@ import math
 import itertools
 import heapq
 from bisect import bisect_left
+from functools import lru_cache
 from collections import deque
 from time import perf_counter
 
@@ -84,6 +85,7 @@ class SpiderManProblem(search.Problem):
         )
         super().__init__(initial_state)
 
+        self._cache_estimate = None
         self._trivially_unsolvable = False
         if start_loc == destination:
             self._table_tier = 3
@@ -107,6 +109,20 @@ class SpiderManProblem(search.Problem):
             self._table_tier = 3
             self._fluid_table = None
             return
+
+        # Byte distances cover costs 0..254. Keep the existing budgeted solver
+        # for small maps and for inputs whose cache tables would grow too large.
+        sites = len(self.web_caches) + 1
+        if (rows * cols >= 256 and self.max_web_fluid <= 254
+                and sites * len(grid_h) <= 8_000_000 and sites * sites <= 100_000):
+            try:
+                planner = _CachePlanner(self, setup_deadline)
+            except _TableBudgetReached:
+                pass
+            else:
+                self._fluid_table = None
+                self._cache_estimate = lru_cache(maxsize=65536)(planner.estimate)
+                return
 
         self._table_tier = 1
         try:
@@ -272,11 +288,13 @@ class SpiderManProblem(search.Problem):
         return damage_map
 
     def _exact_h_cell(self, cell: int, fluid: int, active_cd: tuple[tuple[int, int], ...]):
-        """Compute exact admissible heuristic from flat cell ID and sparse active cooldowns."""
+        """Estimate remaining turns from a flat cell ID and sparse active cooldowns."""
         if cell == self._dest_cell:
             return 1
         if self._trivially_unsolvable:
             return math.inf
+        if self._cache_estimate is not None:
+            return self._cache_estimate(cell, fluid, active_cd)
         while self._fluid_table is not None:
             try:
                 return self._fluid_table.travel_turns_cell(cell, fluid, active_cd) + 1
@@ -393,6 +411,10 @@ class SpiderManProblem(search.Problem):
             return 1
         if self._trivially_unsolvable:
             return math.inf
+        if self._cache_estimate is not None:
+            cell = location[0] * self._stride + location[1]
+            active = tuple((i, rem) for i, rem in enumerate(cooldowns) if rem)
+            return self._cache_estimate(cell, fluid, active)
         while self._fluid_table is not None:
             try:
                 return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
@@ -403,6 +425,229 @@ class SpiderManProblem(search.Problem):
 
 class _TableBudgetReached(Exception):
     """Use the terrain estimate when the optional fluid table exceeds its budget."""
+
+
+class _Terrain:
+    """Reverse swing and fluid distances. Each bit represents a passable tile."""
+
+    def __init__(self, problem, deadline):
+        self.capacity = problem.max_web_fluid
+        rows, cols = problem._rows, problem._cols
+        grid = problem._grid_h
+        heights = sorted(set(grid) - {-1})
+        # Move preparation compares height classes in pairs. Fall back on very
+        # varied terrain, where the original fluid table needs no height masks.
+        if len(heights) > 32:
+            raise _TableBudgetReached
+        codes = {h: i for i, h in enumerate(heights)}
+        codes[-1] = 255
+        packed = bytes(map(codes.__getitem__, grid))
+        if cols > rows:
+            # A fluid-limited neighborhood spans fewer bits with the short side first.
+            packed = b''.join(packed[c::problem._stride] for c in range(cols))
+            rows, cols = cols, rows
+        self.stride = cols + 1
+        self.size = rows * self.stride
+        packed = packed[:self.size][::-1]
+        by_height = {}
+        digits = bytearray(b'0' * 256)
+        for h in heights:
+            digits[codes[h]] = ord('1')
+            by_height[h] = int(packed.translate(digits), 2)
+            digits[codes[h]] = ord('0')
+        passable = sum(by_height.values())
+        lower = 0
+        extremes = []
+        for h, bits in sorted(by_height.items()):
+            extremes.append((bits, lower, passable ^ (lower | bits)))
+            lower |= bits
+
+        self.swings = []
+        self.fluid_moves = []
+        for step, size in ((1, cols), (self.stride, rows)):
+            valid = passable
+            for distance in range(1, min(problem.swing_range, self.capacity, size - 1) + 1):
+                if perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                shift = distance * step
+                valid &= passable << shift
+                self.swings.append((shift, valid, valid >> shift))
+                for positive, legal in ((True, valid), (False, valid >> shift)):
+                    slide = int.__lshift__ if positive else int.__rshift__
+                    if distance > 1:
+                        # Split off a unit step if it preserves fluid cost. Only a
+                        # peak or valley at the split can make the longer swing cheaper.
+                        needed = 0
+                        for middle, below, above in extremes:
+                            needed |= slide(middle, step) & (
+                                (below & slide(below, shift)) | (above & slide(above, shift)))
+                        legal &= needed
+                    if not legal:
+                        continue
+                    masks = {}
+                    base = legal
+                    for landing_h, landing in by_height.items():
+                        destinations = slide(landing, shift) & legal
+                        if destinations:
+                            for source_h, sources in by_height.items():
+                                if source_h < landing_h:
+                                    climbed = destinations & sources
+                                    if climbed:
+                                        base ^= climbed
+                                        cost = distance + landing_h - source_h
+                                        masks[cost] = masks.get(cost, 0) | climbed
+                    if base:
+                        masks[distance] = base
+                    self.fluid_moves.extend((cost, shift, positive, mask)
+                                            for cost, mask in masks.items() if cost <= self.capacity)
+                if (len(self.fluid_moves) + 2 * len(self.swings)) * ((self.size + 7) // 8) > 32_000_000:
+                    raise _TableBudgetReached
+        self.fluid_moves.sort()
+
+    def distances(self, target, deadline):
+        capacity = self.capacity
+        row = target // self.stride
+        # Every tile on a feasible final leg lies within capacity steps of the target.
+        start = max(0, row - capacity) * self.stride
+        stop = min(self.size, (row + capacity + 1) * self.stride)
+        window = (1 << (stop - start)) - 1
+        moves = [(cost, shift, positive, local) for cost, shift, positive, mask in self.fluid_moves
+                 if (local := (mask >> start) & window)]
+        seed = 1 << (target - start)
+        pending = [0] * (capacity + 1)
+        pending[0] = seed
+        fluid_layers = []
+        reached = 0
+        for cost, offered in enumerate(pending):
+            if not (cost & 15) and perf_counter() >= deadline:
+                raise _TableBudgetReached
+            front = offered & ~reached
+            reached |= front
+            fluid_layers.append(reached)
+            if front:
+                for extra, shift, positive, mask in moves:
+                    if cost + extra > capacity:
+                        break
+                    moved = front << shift if positive else front >> shift
+                    pending[cost + extra] |= moved & mask
+
+        # Both distances are optimistic. Swing paths may use any tile with a
+        # feasible fluid route to the destination of this leg.
+        swings = [(s, (p >> start) & reached, (n >> start) & reached) for s, p, n in self.swings]
+        seen = front = seed
+        swing_layers = [seed]
+        while seen != reached:
+            following = 0
+            for shift, positive, negative in swings:
+                following |= ((front << shift) & positive) | ((front >> shift) & negative)
+            front = following & ~seen
+            seen |= front
+            assert front, "A fluid-reachable tile must also be reachable by swings"
+            swing_layers.append(seen)
+            if not (len(swing_layers) & 15) and perf_counter() >= deadline:
+                raise _TableBudgetReached
+        size = (stop - start + 7) // 8
+        lane_mask = int.from_bytes(b'\x01' * size, 'little')
+        return start, self._unpack(fluid_layers, size, lane_mask), self._unpack(swing_layers, size, lane_mask)
+
+    @staticmethod
+    def _unpack(layers, size, lane_mask):
+        """Store distance + 1 per byte; zero means unreachable."""
+        last = len(layers)
+        planes = []
+        for digit in range(last.bit_length()):
+            period = 1 << digit
+            plane = layers[-1] if (last & period) else 0
+            # Each multiple of the period toggles this bit. A prefix mask
+            # before that boundary toggles every earlier tile in one operation.
+            for i in range(period if digit else 2, last + 1, period):
+                plane ^= layers[i - 2]
+            planes.append(plane)
+        result = bytearray(8 * size)
+        for lane in range(8):
+            values = 0
+            for digit, plane in enumerate(planes):
+                values |= ((plane >> lane) & lane_mask) << digit
+            result[lane::8] = values.to_bytes(size, 'little')
+        return result
+
+
+class _CachePlanner:
+    """Lower bound over consecutive refills, including each cache's reuse delay."""
+
+    def __init__(self, problem, deadline):
+        capacity = self.capacity = problem.max_web_fluid
+        sites = [*problem._caches_by_cell, problem._dest_cell]
+        self.info = list(problem._caches_by_cell.values())
+        self.goal = len(self.info)
+        self.links_by_cell = {}
+        terrain = _Terrain(problem, deadline)
+        self.original_stride = problem._stride
+        self.transposed_stride = terrain.stride if problem._cols > problem._rows else 0
+        self.distances = []
+        for cell in sites:
+            if perf_counter() >= deadline:
+                raise _TableBudgetReached
+            self.distances.append(terrain.distances(self.index(cell), deadline))
+        # tail[i][f] is the remaining time immediately after refilling cache i with f fluid.
+        self.tail = [[math.inf] * (capacity + 1) for _ in self.info]
+        incoming = [[] for _ in self.info]
+        queue = []
+        for i, cell in enumerate(sites[:-1]):
+            for j, spend, turns in self.links(cell):
+                if j == self.goal:
+                    heapq.heappush(queue, (turns + 1, spend, i))
+                else:
+                    delay = self.info[i][2] if i == j else 0
+                    incoming[j].append((i, spend, max(delay, turns) + 1))
+        lowest = [capacity + 1] * self.goal
+        while queue:
+            turns, required, j = heapq.heappop(queue)
+            if required >= lowest[j]:
+                continue
+            if perf_counter() >= deadline:
+                raise _TableBudgetReached
+            self.tail[j][required:lowest[j]] = [turns] * (lowest[j] - required)
+            lowest[j] = required
+            before_refill = max(0, required - self.info[j][1])
+            for i, spend, duration in incoming[j]:
+                need = spend + before_refill
+                if need < lowest[i]:
+                    heapq.heappush(queue, (turns + duration, need, i))
+
+    def index(self, cell):
+        if self.transposed_stride:
+            row, col = divmod(cell, self.original_stride)
+            return col * self.transposed_stride + row
+        return cell
+
+    def links(self, cell):
+        options = self.links_by_cell.get(cell)
+        if options is None:
+            options = []
+            index = self.index(cell)
+            for j, (start, ground, swings) in enumerate(self.distances):
+                pos = index - start
+                if 0 <= pos < len(ground) and ground[pos]:
+                    options.append((j, ground[pos] - 1, swings[pos] - 1))
+            self.links_by_cell[cell] = options
+        return options
+
+    def estimate(self, cell, fluid, cooldowns):
+        best = math.inf
+        for j, spend, travel in self.links(cell):
+            if spend > fluid:
+                continue
+            if j == self.goal:
+                best = min(best, travel + 1)
+            else:
+                post = min(self.capacity, fluid - spend + self.info[j][1])
+                for i, remaining in cooldowns:
+                    if i == j:
+                        travel = max(travel, remaining)
+                        break
+                best = min(best, travel + 1 + self.tail[j][post])
+        return best
 
 
 class _FluidTable:
