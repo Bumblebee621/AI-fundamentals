@@ -3,7 +3,6 @@ import math
 import itertools
 import heapq
 from bisect import bisect_left
-from functools import lru_cache
 from collections import deque
 from time import perf_counter
 
@@ -61,7 +60,6 @@ class SpiderManProblem(search.Problem):
             cell_cycles.append(tuple(r * stride + c for r, c in cycle))
         self._villain_cell_cycles = tuple(cell_cycles)
         self.patrol_period = math.lcm(*(len(cycle) for cycle in self.villain_cycles.values()))
-        self._villain_damage_by_phase: dict[int, dict[tuple[int, int], int]] = {}
         self._villain_damage_cell_by_phase: dict[int, dict[int, int]] = {}
         self._cell_swing_cache: dict[int, tuple[tuple[int, int], ...]] = {}
 
@@ -76,6 +74,7 @@ class SpiderManProblem(search.Problem):
         # State fields: location, web fluid, patrol phase, cache cooldowns, finished.
         start_loc = tuple(spiderman["starting_location"])
         start_fluid = spiderman["starting_web_fluid"]
+        self._start_cell = start_loc[0] * stride + start_loc[1]
         initial_state = (
             start_loc,
             start_fluid,
@@ -86,28 +85,27 @@ class SpiderManProblem(search.Problem):
         super().__init__(initial_state)
 
         self._cache_estimate = None
-        self._trivially_unsolvable = False
+        self._fluid_table = None
+        self._table_tier = 3
+        self._dest_unreachable = False
+        self._start_trapped = False
+        self._max_start_fluid = start_fluid
         if start_loc == destination:
-            self._table_tier = 3
-            self._fluid_table = None
             return
 
         # Fast-fail if Spider-Man cannot legally leave the start tile or nothing can enter the goal.
         start_cache = self.web_caches.get(start_loc)
         max_start_fluid = (
-            self.max_web_fluid
+            max(start_fluid, self.max_web_fluid)
             if (start_cache is not None and start_cache[1] > 0)
             else start_fluid
         )
-        if not any(cost <= max_start_fluid for _, cost in self._tile_swings(start_loc)):
-            self._trivially_unsolvable = True
-            self._table_tier = 3
-            self._fluid_table = None
+        self._max_start_fluid = max_start_fluid
+        if not self._has_incoming_swing_to_dest(max(self.max_web_fluid, start_fluid)):
+            self._dest_unreachable = True
             return
-        if not self._has_incoming_swing_to_dest():
-            self._trivially_unsolvable = True
-            self._table_tier = 3
-            self._fluid_table = None
+        if not any(cost <= max_start_fluid for _, cost in self._cell_swings(self._start_cell)):
+            self._start_trapped = True
             return
 
         # Byte distances cover costs 0..254. Keep the existing budgeted solver
@@ -120,7 +118,7 @@ class SpiderManProblem(search.Problem):
             except _TableBudgetReached:
                 pass
             else:
-                self._fluid_table = None
+                self._table_tier = 0
                 self._cache_estimate = planner.estimate
                 return
 
@@ -130,13 +128,12 @@ class SpiderManProblem(search.Problem):
         except _TableBudgetReached:
             self._fallback_to_tier2()
 
-    def _has_incoming_swing_to_dest(self) -> bool:
-        """Return True if at least one passable tile can swing onto destination within max_web_fluid."""
+    def _has_incoming_swing_to_dest(self, cap: int) -> bool:
+        """Return True if at least one passable tile can swing onto destination within cap."""
         grid_h = self._grid_h
         stride = self._stride
         dest_cell = self._dest_cell
         ht = grid_h[dest_cell]
-        cap = self.max_web_fluid
         reach = self.swing_range
         for step in (-stride, stride, -1, 1):
             pos = dest_cell
@@ -152,45 +149,13 @@ class SpiderManProblem(search.Problem):
     def _tile_swings(self, location: tuple[int, int]):
         """Lazily compute and cache legal (target, cost) swings from one tile."""
         swings = self._swing_cache.get(location)
-        if swings is not None:
-            return swings
-        r, c = location
-        stride = self._stride
-        grid_h = self._grid_h
-        cell = r * stride + c
-        h0 = grid_h[cell]
-        reach = self.swing_range
-        result = []
-        pos = cell
-        for d in range(1, reach + 1):
-            pos -= stride
-            hs = grid_h[pos]
-            if hs < 0:
-                break
-            result.append(((r - d, c), d + (hs - h0 if hs > h0 else 0)))
-        pos = cell
-        for d in range(1, reach + 1):
-            pos += stride
-            hs = grid_h[pos]
-            if hs < 0:
-                break
-            result.append(((r + d, c), d + (hs - h0 if hs > h0 else 0)))
-        pos = cell
-        for d in range(1, reach + 1):
-            pos -= 1
-            hs = grid_h[pos]
-            if hs < 0:
-                break
-            result.append(((r, c - d), d + (hs - h0 if hs > h0 else 0)))
-        pos = cell
-        for d in range(1, reach + 1):
-            pos += 1
-            hs = grid_h[pos]
-            if hs < 0:
-                break
-            result.append(((r, c + d), d + (hs - h0 if hs > h0 else 0)))
-        swings = tuple(result)
-        self._swing_cache[location] = swings
+        if swings is None:
+            stride = self._stride
+            swings = tuple(
+                ((pos // stride, pos % stride), cost)
+                for pos, cost in self._cell_swings(location[0] * stride + location[1])
+            )
+            self._swing_cache[location] = swings
         return swings
 
     @property
@@ -291,7 +256,7 @@ class SpiderManProblem(search.Problem):
         """Estimate remaining turns from a flat cell ID and sparse active cooldowns."""
         if cell == self._dest_cell:
             return 1
-        if self._trivially_unsolvable:
+        if self._dest_unreachable or (self._start_trapped and cell == self._start_cell and fluid <= self._max_start_fluid):
             return math.inf
         if self._cache_estimate is not None:
             return self._cache_estimate(cell, fluid, active_cd)
@@ -302,18 +267,6 @@ class SpiderManProblem(search.Problem):
                 self._fallback_to_tier2()
         stride = self._stride
         return self.min_swings_to_goal.get((cell // stride, cell % stride), math.inf) + 1
-
-    def _villain_damage_at_phase(self, phase: int) -> dict[tuple[int, int], int]:
-        """Lazily cache total villain damage per tile for a given patrol phase."""
-        damage_map = self._villain_damage_by_phase.get(phase)
-        if damage_map is None:
-            damage_map = {}
-            dmg = self.villain_damage
-            for cycle in self.villain_cycles.values():
-                tile = cycle[phase % len(cycle)]
-                damage_map[tile] = damage_map.get(tile, 0) + dmg
-            self._villain_damage_by_phase[phase] = damage_map
-        return damage_map
 
     def actions(self, state: tuple[tuple[int, int], int, int, tuple[int, ...], bool]) -> list[tuple]:
         """Return the valid actions that can be executed in the given state."""
@@ -339,64 +292,28 @@ class SpiderManProblem(search.Problem):
             return (location, fluid, patrol_phase, cooldowns, True)
 
         next_cooldowns = [max(0, remaining - 1) for remaining in cooldowns]
+        stride = self._stride
         if action_name == "swing":
-            target = action[1]
             r, c = location
-            tr, tc = target
-            stride = self._stride
+            tr, tc = action[1]
             grid_h = self._grid_h
             h0 = grid_h[r * stride + c]
             h1 = grid_h[tr * stride + tc]
             fluid -= abs(tr - r) + abs(tc - c) + (h1 - h0 if h1 > h0 else 0)
-            location = target
+            location = (tr, tc)
         elif action_name == "refill":
             index, amount, cooldown = self.web_caches[location]
             fluid = min(self.max_web_fluid, fluid + amount)
             next_cooldowns[index] = cooldown
 
         next_phase = (patrol_phase + 1) % self.patrol_period
-        fluid -= self._villain_damage_at_phase(next_phase).get(location, 0)
+        fluid -= self._villain_damage_cell_at_phase(next_phase).get(
+            location[0] * stride + location[1], 0
+        )
 
         if fluid < 0:
             return None
         return (location, fluid, next_phase, tuple(next_cooldowns), False)
-
-    def _search_successors(self, state):
-        """Yield non-dominated legal (action, next_state) pairs in a single pass for A*."""
-        location, fluid, patrol_phase, cooldowns, finished = state
-        if finished:
-            return
-        if location == self.destination:
-            yield (("finish",), (location, fluid, patrol_phase, cooldowns, True))
-            return
-
-        next_phase = (patrol_phase + 1) % self.patrol_period
-        damage_at_next = self._villain_damage_at_phase(next_phase)
-        has_cooldown = any(cooldowns)
-        if has_cooldown:
-            dec_cooldowns = tuple(remaining - 1 if remaining > 0 else 0 for remaining in cooldowns)
-        else:
-            dec_cooldowns = cooldowns
-
-        for target, cost in self._tile_swings(location):
-            next_fluid = fluid - cost - damage_at_next.get(target, 0)
-            if next_fluid >= 0:
-                yield (("swing", target), (target, next_fluid, next_phase, dec_cooldowns, False))
-
-        location_damage = damage_at_next.get(location, 0)
-        if self.patrol_period > 1 or has_cooldown:
-            wait_fluid = fluid - location_damage
-            if wait_fluid >= 0:
-                yield (("wait",), (location, wait_fluid, next_phase, dec_cooldowns, False))
-
-        if fluid < self.max_web_fluid:
-            cache = self.web_caches.get(location)
-            if cache is not None and cooldowns[cache[0]] == 0:
-                index, amount, cooldown = cache
-                refill_fluid = min(self.max_web_fluid, fluid + amount) - location_damage
-                if refill_fluid >= 0:
-                    refill_cooldowns = dec_cooldowns[:index] + (cooldown,) + dec_cooldowns[index + 1:]
-                    yield (("refill",), (location, refill_fluid, next_phase, refill_cooldowns, False))
 
     def goal_test(self, state):
         """Return True once Spider-Man has executed the finish action."""
@@ -407,20 +324,9 @@ class SpiderManProblem(search.Problem):
         location, fluid, _, cooldowns, finished = node.state
         if finished:
             return 0
-        if location == self.destination:
-            return 1
-        if self._trivially_unsolvable:
-            return math.inf
-        if self._cache_estimate is not None:
-            cell = location[0] * self._stride + location[1]
-            active = tuple((i, rem) for i, rem in enumerate(cooldowns) if rem)
-            return self._cache_estimate(cell, fluid, active)
-        while self._fluid_table is not None:
-            try:
-                return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
-            except _TableBudgetReached:
-                self._fallback_to_tier2()
-        return self.min_swings_to_goal.get(location, math.inf) + 1
+        cell = location[0] * self._stride + location[1]
+        active = tuple((i, rem) for i, rem in enumerate(cooldowns) if rem)
+        return self._exact_h_cell(cell, fluid, active)
 
 
 class _TableBudgetReached(Exception):
@@ -597,52 +503,18 @@ class _Terrain:
         fluid_layers = []
         reached = 0
         max_pending = 0
+        min_extra = extra_moves[0][0] if extra_moves else capacity + 1
 
-        if extra_moves:
-            min_extra = extra_moves[0][0]
-            for cost in range(capacity + 1):
-                if cost > max_pending:
-                    break
-                if not (cost & 15) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                front = pending[cost] & ~reached
-                reached |= front
-                fluid_layers.append(reached)
-                if front:
-                    if cost < capacity:
-                        nxt = (
-                            ((front << 1) & m_p1)
-                            | ((front >> 1) & m_m1)
-                            | ((front << stride) & m_ps)
-                            | ((front >> stride) & m_ms)
-                        )
-                        if nxt:
-                            pending[cost + 1] |= nxt
-                            if cost + 1 > max_pending:
-                                max_pending = cost + 1
-                    if cost + min_extra <= capacity:
-                        cfront = front & local_trig
-                        if cfront:
-                            for extra, shift, positive, mask in extra_moves:
-                                nc = cost + extra
-                                if nc > capacity:
-                                    break
-                                moved = (cfront << shift) if positive else (cfront >> shift)
-                                hit = moved & mask
-                                if hit:
-                                    pending[nc] |= hit
-                                    if nc > max_pending:
-                                        max_pending = nc
-        else:
-            for cost in range(capacity + 1):
-                if cost > max_pending:
-                    break
-                if not (cost & 15) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                front = pending[cost] & ~reached
-                reached |= front
-                fluid_layers.append(reached)
-                if front and cost < capacity:
+        for cost in range(capacity + 1):
+            if cost > max_pending:
+                break
+            if not (cost & 15) and perf_counter() >= deadline:
+                raise _TableBudgetReached
+            front = pending[cost] & ~reached
+            reached |= front
+            fluid_layers.append(reached)
+            if front:
+                if cost < capacity:
                     nxt = (
                         ((front << 1) & m_p1)
                         | ((front >> 1) & m_m1)
@@ -651,7 +523,21 @@ class _Terrain:
                     )
                     if nxt:
                         pending[cost + 1] |= nxt
-                        max_pending = cost + 1
+                        if cost + 1 > max_pending:
+                            max_pending = cost + 1
+                if cost + min_extra <= capacity:
+                    cfront = front & local_trig
+                    if cfront:
+                        for extra, shift, positive, mask in extra_moves:
+                            nc = cost + extra
+                            if nc > capacity:
+                                break
+                            moved = (cfront << shift) if positive else (cfront >> shift)
+                            hit = moved & mask
+                            if hit:
+                                pending[nc] |= hit
+                                if nc > max_pending:
+                                    max_pending = nc
 
         # Tighten to the byte-aligned span of actually reached tiles before swing BFS & unpack.
         lo_shift = ((reached & -reached).bit_length() - 1) & ~7
@@ -744,7 +630,6 @@ class _CachePlanner:
         sites = [*problem._caches_by_cell, problem._dest_cell]
         self.info = list(problem._caches_by_cell.values())
         self.goal = len(self.info)
-        self.links_by_cell = {}
         terrain = _Terrain(problem, deadline)
         self.original_stride = problem._stride
         self.transposed_stride = terrain.stride if problem._cols > problem._rows else 0
@@ -762,12 +647,16 @@ class _CachePlanner:
         incoming = [[] for _ in self.info]
         queue = []
         for i, cell in enumerate(sites[:-1]):
-            for j, spend, turns in self.links(cell):
-                if j == self.goal:
-                    heapq.heappush(queue, (turns + 1, spend, i))
-                else:
-                    delay = self.info[i][2] if i == j else 0
-                    incoming[j].append((i, spend, max(delay, turns) + 1))
+            idx = self.index(cell)
+            for j, (start, ground, swings) in enumerate(self.distances):
+                pos = idx - start
+                if 0 <= pos < len(ground) and ground[pos]:
+                    spend, turns = ground[pos] - 1, swings[pos] - 1
+                    if j == self.goal:
+                        heapq.heappush(queue, (turns + 1, spend, i))
+                    else:
+                        delay = self.info[i][2] if i == j else 0
+                        incoming[j].append((i, spend, max(delay, turns) + 1))
         lowest = [capacity + 1] * self.goal
         while queue:
             turns, required, j = heapq.heappop(queue)
@@ -812,18 +701,6 @@ class _CachePlanner:
             row, col = divmod(cell, self.original_stride)
             return col * self.transposed_stride + row
         return cell
-
-    def links(self, cell):
-        options = self.links_by_cell.get(cell)
-        if options is None:
-            options = []
-            index = self.index(cell)
-            for j, (start, ground, swings) in enumerate(self.distances):
-                pos = index - start
-                if 0 <= pos < len(ground) and ground[pos]:
-                    options.append((j, ground[pos] - 1, swings[pos] - 1))
-            self.links_by_cell[cell] = options
-        return options
 
     def estimate(self, cell, fluid, cooldowns):
         cell_options = self._cell_options
@@ -912,11 +789,12 @@ class _FluidTable:
         capacity = problem.max_web_fluid
         reach_h = min(reach, problem._cols - 1, capacity)
         reach_v = min(reach, problem._rows - 1, capacity)
-        self._tail_r = tuple((d, d) for d in range(2, reach_h + 1))
-        self._tail_l = tuple((-d, d) for d in range(2, reach_h + 1))
-        self._tail_d = tuple((d * stride, d) for d in range(2, reach_v + 1))
-        self._tail_u = tuple((-d * stride, d) for d in range(2, reach_v + 1))
-        self._has_swings = reach > 0 and capacity > 0
+        self._dir_rays = (
+            tuple((d, d) for d in range(1, reach_h + 1)),
+            tuple((-d, d) for d in range(1, reach_h + 1)),
+            tuple((d * stride, d) for d in range(1, reach_v + 1)),
+            tuple((-d * stride, d) for d in range(1, reach_v + 1)),
+        )
 
         self.variants = [None] * num_free
         self._stationary_dmg, self._incoming_extra, self._refill_items = self._build_extra_edges(
@@ -936,13 +814,9 @@ class _FluidTable:
         if self._budget_remaining <= 0:
             raise _TableBudgetReached
 
-    @staticmethod
-    def _check_time(deadline):
+    def _build_extra_edges(self, problem, deadline, track_cooldowns=True):
         if perf_counter() >= deadline:
             raise _TableBudgetReached
-
-    def _build_extra_edges(self, problem, deadline, track_cooldowns=True):
-        self._check_time(deadline)
         stride = self._stride
         grid_h = self._grid_h
         num_free = self._num_free
@@ -961,42 +835,33 @@ class _FluidTable:
 
         incoming_extra = [None] * num_free
         refills = {}
-        web_caches = problem.web_caches
+        caches_by_cell = problem._caches_by_cell
 
         if not track_cooldowns:
-            for (r, c), (_, amount, _) in web_caches.items():
-                cell = r * stride + c
+            for cell, (_, amount, _) in caches_by_cell.items():
                 if grid_h[cell] < 0 or cell == dest_id:
                     continue
                 dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
-                bucket = refills.get(cell)
-                if bucket is None:
-                    refills[cell] = [(cell, dmg, amount)]
-                else:
-                    bucket.append((cell, dmg, amount))
+                refills.setdefault(cell, []).append((cell, dmg, amount))
             return dmg_by_state, incoming_extra, tuple(refills.items())
 
         variants = self.variants
         timer_states = []
         edge_count = 0
 
-        def get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, rem):
+        def get_variant(target_cell, cache_cell, cache_r, cache_c, cache_index, rem):
             by_tile = variants[target_cell]
             if by_tile is None:
                 timers = {}
                 variants[target_cell] = {cache_index: timers}
             else:
-                timers = by_tile.get(cache_index)
-                if timers is None:
-                    timers = {}
-                    by_tile[cache_index] = timers
-                else:
-                    sid = timers.get(rem)
-                    if sid is not None:
-                        return sid
+                timers = by_tile.setdefault(cache_index, {})
+                sid = timers.get(rem)
+                if sid is not None:
+                    return sid
             sid = len(incoming_extra)
             timers[rem] = sid
-            timer_states.append((sid, target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, rem))
+            timer_states.append((sid, target_cell, cache_cell, cache_r, cache_c, cache_index, rem))
             incoming_extra.append([])
             if dmg_by_state is not None:
                 dmg_by_state.append(dmg_by_state[target_cell])
@@ -1009,97 +874,54 @@ class _FluidTable:
             else:
                 bucket.append((src, cost))
 
-        caches_by_cell = {}
-        for (r, c), info in web_caches.items():
-            cell = r * stride + c
+        def step_dest(target_cell, cache_cell, cache_r, cache_c, cache_index, next_rem):
+            if next_rem <= 0 or target_cell == dest_id:
+                return target_cell
+            if target_cell == cache_cell:
+                return get_variant(target_cell, cache_cell, cache_r, cache_c, cache_index, next_rem)
+            if reach > 0:
+                tr, tc = divmod(target_cell, stride)
+                if (abs(tr - cache_r) + reach - 1) // reach + (abs(tc - cache_c) + reach - 1) // reach < next_rem:
+                    return get_variant(target_cell, cache_cell, cache_r, cache_c, cache_index, next_rem)
+            return target_cell
+
+        for cell, (cache_index, amount, cooldown) in caches_by_cell.items():
             if grid_h[cell] < 0 or cell == dest_id:
                 continue
-            caches_by_cell[cell] = info
-            cache_index, amount, cooldown = info
             dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
             if cooldown > 0:
-                dest = get_variant(cell, r, c, cell, r, c, cache_index, cooldown)
+                cr, cc = divmod(cell, stride)
+                dest = get_variant(cell, cell, cr, cc, cache_index, cooldown)
             else:
                 dest = cell
-            bucket = refills.get(dest)
-            if bucket is None:
-                refills[dest] = [(cell, dmg, amount)]
-            else:
-                bucket.append((cell, dmg, amount))
+            refills.setdefault(dest, []).append((cell, dmg, amount))
             edge_count += 1
 
         # Expand discovered cooldown timer states only; free-to-free swings use ray-cutoff on grid_h.
-        cached_swings = {}
-        dirs = ((-1, 0, -stride), (1, 0, stride), (0, -1, -1), (0, 1, 1))
-        for idx, (sid, cell, r, c, cache_cell, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
+        cell_swings = problem._cell_swings
+        for idx, (sid, cell, cache_cell, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
             if not (idx & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
-            swings = cached_swings.get(cell)
-            if swings is None:
-                h0 = grid_h[cell]
-                swings = []
-                for dr, dc, step in dirs:
-                    pos = cell
-                    for d in range(1, reach + 1):
-                        pos += step
-                        hs = grid_h[pos]
-                        if hs < 0:
-                            break
-                        cost = d + (hs - h0 if hs > h0 else 0)
-                        if cost <= capacity:
-                            swings.append((pos, r + dr * d, c + dc * d, cost))
-                cached_swings[cell] = swings
-
-            if remaining == 1:
-                for target_cell, _, _, cost in swings:
-                    add_extra(target_cell, sid, cost)
-                add_extra(cell, sid, 0)
-            elif remaining == 2:
-                for target_cell, tr, tc, cost in swings:
-                    if target_cell == cache_cell:
-                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, 1)
-                    else:
-                        dest = target_cell
+            next_rem = remaining - 1
+            for target_cell, cost in cell_swings(cell):
+                if cost <= capacity:
+                    dest = step_dest(target_cell, cache_cell, cache_r, cache_c, cache_index, next_rem)
                     add_extra(dest, sid, cost)
-                wait_dest = (
-                    get_variant(cell, r, c, cache_cell, cache_r, cache_c, cache_index, 1)
-                    if cell == cache_cell
-                    else cell
-                )
-                add_extra(wait_dest, sid, 0)
-            else:
-                next_rem = remaining - 1
-                for target_cell, tr, tc, cost in swings:
-                    if target_cell == dest_id:
-                        dest = target_cell
-                    elif target_cell == cache_cell:
-                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, next_rem)
-                    elif (
-                        (tr == cache_r and -reach <= tc - cache_c <= reach)
-                        or (tc == cache_c and -reach <= tr - cache_r <= reach)
-                    ):
-                        dest = get_variant(target_cell, tr, tc, cache_cell, cache_r, cache_c, cache_index, next_rem)
-                    else:
-                        dest = target_cell
-                    add_extra(dest, sid, cost)
+                    edge_count += 1
 
-                wait_dest = get_variant(cell, r, c, cache_cell, cache_r, cache_c, cache_index, next_rem)
-                incoming_extra[wait_dest].append((sid, 0))
+            add_extra(step_dest(cell, cache_cell, cache_r, cache_c, cache_index, next_rem), sid, 0)
+            edge_count += 1
 
-            edge_count += len(swings) + 1
             cache = caches_by_cell.get(cell)
             if cache is not None and cell != cache_cell:
                 new_index, amount, cooldown = cache
                 dmg = dmg_by_state[cell] if dmg_by_state is not None else 0
                 if cooldown > 0:
-                    dest = get_variant(cell, r, c, cell, r, c, new_index, cooldown)
+                    cr, cc = divmod(cell, stride)
+                    dest = get_variant(cell, cell, cr, cc, new_index, cooldown)
                 else:
                     dest = cell
-                bucket = refills.get(dest)
-                if bucket is None:
-                    refills[dest] = [(sid, dmg, amount)]
-                else:
-                    bucket.append((sid, dmg, amount))
+                refills.setdefault(dest, []).append((sid, dmg, amount))
                 edge_count += 1
             if edge_count >= 1_000_000:
                 raise _TableBudgetReached
@@ -1121,286 +943,47 @@ class _FluidTable:
         layer = self._layer
         following = {}
 
-        if dmg_by_state is None:
-            tail_r = self._tail_r
-            tail_l = self._tail_l
-            tail_d = self._tail_d
-            tail_u = self._tail_u
-            has_swings = self._has_swings
-            for target, needed in layer.items():
-                if target < num_free and has_swings and needed < capacity:
-                    ht = grid_h[target]
-                    n1 = needed + 1
-                    # Right (+1)
-                    pos = target + 1
-                    hs = grid_h[pos]
-                    if hs >= 0:
+        dir_rays = self._dir_rays
+        for target, needed in layer.items():
+            base = needed + dmg_by_state[target] if dmg_by_state is not None else needed
+            if base > capacity:
+                continue
+            if target < num_free and base < capacity:
+                ht = grid_h[target]
+                for ray in dir_rays:
+                    for off, d in ray:
+                        pos = target + off
+                        hs = grid_h[pos]
+                        if hs < 0:
+                            break
+                        nd = base + d
                         bn = best_needed[pos]
                         if hs == ht:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = pos in following
+                            if nd < bn:
+                                best_needed[pos] = nd
+                                following[pos] = nd
+                            elif pos not in following and (dmg_by_state is None or dmg_by_state[pos] == 0):
+                                break
                         elif hs < ht:
-                            req = n1 + ht - hs
+                            req = nd + ht - hs
                             if req < bn:
                                 best_needed[pos] = req
                                 following[pos] = req
-                                go = True
-                            else:
-                                go = not (bn <= n1 and pos not in following)
+                            elif bn <= nd and pos not in following and (dmg_by_state is None or dmg_by_state[pos] == 0):
+                                break
                         else:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = not (bn + hs - ht <= n1 and pos not in following)
-                        if go:
-                            for off, d in tail_r:
-                                pos = target + off
-                                hs = grid_h[pos]
-                                if hs < 0:
-                                    break
-                                nd = needed + d
-                                bn = best_needed[pos]
-                                if hs == ht:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif pos not in following:
-                                        break
-                                elif hs < ht:
-                                    req = nd + ht - hs
-                                    if req < bn:
-                                        best_needed[pos] = req
-                                        following[pos] = req
-                                    elif bn <= nd and pos not in following:
-                                        break
-                                else:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif bn + hs - ht <= nd and pos not in following:
-                                        break
-                    # Left (-1)
-                    pos = target - 1
-                    hs = grid_h[pos]
-                    if hs >= 0:
-                        bn = best_needed[pos]
-                        if hs == ht:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = pos in following
-                        elif hs < ht:
-                            req = n1 + ht - hs
-                            if req < bn:
-                                best_needed[pos] = req
-                                following[pos] = req
-                                go = True
-                            else:
-                                go = not (bn <= n1 and pos not in following)
-                        else:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = not (bn + hs - ht <= n1 and pos not in following)
-                        if go:
-                            for off, d in tail_l:
-                                pos = target + off
-                                hs = grid_h[pos]
-                                if hs < 0:
-                                    break
-                                nd = needed + d
-                                bn = best_needed[pos]
-                                if hs == ht:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif pos not in following:
-                                        break
-                                elif hs < ht:
-                                    req = nd + ht - hs
-                                    if req < bn:
-                                        best_needed[pos] = req
-                                        following[pos] = req
-                                    elif bn <= nd and pos not in following:
-                                        break
-                                else:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif bn + hs - ht <= nd and pos not in following:
-                                        break
-                    # Down (+stride)
-                    pos = target + stride
-                    hs = grid_h[pos]
-                    if hs >= 0:
-                        bn = best_needed[pos]
-                        if hs == ht:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = pos in following
-                        elif hs < ht:
-                            req = n1 + ht - hs
-                            if req < bn:
-                                best_needed[pos] = req
-                                following[pos] = req
-                                go = True
-                            else:
-                                go = not (bn <= n1 and pos not in following)
-                        else:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = not (bn + hs - ht <= n1 and pos not in following)
-                        if go:
-                            for off, d in tail_d:
-                                pos = target + off
-                                hs = grid_h[pos]
-                                if hs < 0:
-                                    break
-                                nd = needed + d
-                                bn = best_needed[pos]
-                                if hs == ht:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif pos not in following:
-                                        break
-                                elif hs < ht:
-                                    req = nd + ht - hs
-                                    if req < bn:
-                                        best_needed[pos] = req
-                                        following[pos] = req
-                                    elif bn <= nd and pos not in following:
-                                        break
-                                else:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif bn + hs - ht <= nd and pos not in following:
-                                        break
-                    # Up (-stride)
-                    pos = target - stride
-                    hs = grid_h[pos]
-                    if hs >= 0:
-                        bn = best_needed[pos]
-                        if hs == ht:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = pos in following
-                        elif hs < ht:
-                            req = n1 + ht - hs
-                            if req < bn:
-                                best_needed[pos] = req
-                                following[pos] = req
-                                go = True
-                            else:
-                                go = not (bn <= n1 and pos not in following)
-                        else:
-                            if n1 < bn:
-                                best_needed[pos] = n1
-                                following[pos] = n1
-                                go = True
-                            else:
-                                go = not (bn + hs - ht <= n1 and pos not in following)
-                        if go:
-                            for off, d in tail_u:
-                                pos = target + off
-                                hs = grid_h[pos]
-                                if hs < 0:
-                                    break
-                                nd = needed + d
-                                bn = best_needed[pos]
-                                if hs == ht:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif pos not in following:
-                                        break
-                                elif hs < ht:
-                                    req = nd + ht - hs
-                                    if req < bn:
-                                        best_needed[pos] = req
-                                        following[pos] = req
-                                    elif bn <= nd and pos not in following:
-                                        break
-                                else:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif bn + hs - ht <= nd and pos not in following:
-                                        break
-                extra = incoming_extra[target]
-                if extra is not None:
-                    for source, spend in extra:
-                        required = needed + spend
-                        if required < best_needed[source]:
-                            best_needed[source] = required
-                            following[source] = required
-        else:
-            dir_rays = (
-                ((1, 1),) + self._tail_r,
-                ((-1, 1),) + self._tail_l,
-                ((stride, 1),) + self._tail_d,
-                ((-stride, 1),) + self._tail_u,
-            )
-            has_swings = self._has_swings
-            for target, needed in layer.items():
-                base = needed + dmg_by_state[target]
-                if base <= capacity:
-                    if target < num_free and has_swings and base < capacity:
-                        ht = grid_h[target]
-                        for ray in dir_rays:
-                            for off, d in ray:
-                                pos = target + off
-                                hs = grid_h[pos]
-                                if hs < 0:
-                                    break
-                                nd = base + d
-                                bn = best_needed[pos]
-                                if hs == ht:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif dmg_by_state[pos] == 0 and pos not in following:
-                                        break
-                                elif hs < ht:
-                                    req = nd + ht - hs
-                                    if req < bn:
-                                        best_needed[pos] = req
-                                        following[pos] = req
-                                    elif bn <= nd and dmg_by_state[pos] == 0 and pos not in following:
-                                        break
-                                else:
-                                    if nd < bn:
-                                        best_needed[pos] = nd
-                                        following[pos] = nd
-                                    elif bn + hs - ht <= nd and dmg_by_state[pos] == 0 and pos not in following:
-                                        break
-                    extra = incoming_extra[target]
-                    if extra is not None:
-                        for source, spend in extra:
-                            required = base + spend
-                            if required < best_needed[source]:
-                                best_needed[source] = required
-                                following[source] = required
+                            if nd < bn:
+                                best_needed[pos] = nd
+                                following[pos] = nd
+                            elif bn + hs - ht <= nd and pos not in following and (dmg_by_state is None or dmg_by_state[pos] == 0):
+                                break
+            extra = incoming_extra[target]
+            if extra is not None:
+                for source, spend in extra:
+                    required = base + spend
+                    if required < best_needed[source]:
+                        best_needed[source] = required
+                        following[source] = required
 
         layer_get = layer.get
         for rtarget, refill_edges in self._refill_items:
@@ -1467,26 +1050,50 @@ class _FluidTable:
                                     return math.inf
         return estimate
 
-    def travel_turns(self, tile, fluid, cooldowns):
-        cell = tile[0] * self._stride + tile[1]
-        estimate = self._first_affordable(cell, fluid)
-        if estimate == math.inf:
-            return math.inf
-        by_tile = self.variants[cell]
-        if by_tile is not None:
-            for cache_index, timers in by_tile.items():
-                state_id = timers.get(cooldowns[cache_index])
-                if state_id is not None:
-                    alt = self._first_affordable(state_id, fluid)
-                    if alt > estimate:
-                        estimate = alt
-                        if estimate == math.inf:
-                            return math.inf
-        return estimate
-
 
 def create_spiderman_problem(game):
     return SpiderManProblem(game)
+
+
+def _deferred_table_h(table, cell, fluid, active_cd):
+    """Return (h_val, is_exact) from _FluidTable without advancing its DP layers."""
+    best_needed = table._best_needed
+    if best_needed[cell] > fluid:
+        return (math.inf, True) if not table._layer else (table._turns + 2, False)
+    labels = table.labels
+    neg_f = -fluid
+    lbls = labels[cell]
+    if lbls[0][0] >= neg_f:
+        est = lbls[0][1]
+    else:
+        idx = bisect_left(lbls, (neg_f,))
+        est = lbls[idx][1] if idx < len(lbls) else math.inf
+    if est == math.inf:
+        return (math.inf, True)
+    exact = True
+    if active_cd:
+        by_tile = table.variants[cell]
+        if by_tile is not None:
+            for ci, rem in active_cd:
+                timers = by_tile.get(ci)
+                if timers is not None:
+                    sid = timers.get(rem)
+                    if sid is not None:
+                        if best_needed[sid] > fluid:
+                            if not table._layer:
+                                return (math.inf, True)
+                            return (table._turns + 2, False)
+                        vl = labels[sid]
+                        if vl[0][0] >= neg_f:
+                            alt = vl[0][1]
+                        else:
+                            vi = bisect_left(vl, (neg_f,))
+                            alt = vl[vi][1] if vi < len(vl) else math.inf
+                        if alt > est:
+                            est = alt
+                            if est == math.inf:
+                                return (math.inf, True)
+    return (est + 1, exact)
 
 
 def _astar_spiderman(problem):
@@ -1510,17 +1117,16 @@ def _astar_spiderman(problem):
     heappop = heapq.heappop
     heappush = heapq.heappush
     patrol_period = problem.patrol_period
-    has_villains = bool(problem._villain_cell_cycles)
+    has_villains = bool(problem._villain_cell_cycles) and problem.villain_damage > 0
     max_web_fluid = problem.max_web_fluid
     caches_by_cell = problem._caches_by_cell
     cell_swings = problem._cell_swings
     villain_dmg_at = problem._villain_damage_cell_at_phase
     cache_est = problem._cache_estimate
-    _bisect_left = bisect_left
     _inf = math.inf
     _tuple = tuple
 
-    def push_candidate(ncell, nfluid, nphase, ncd, g_prime, parent_nid, action_code, table, best_needed, labels, variants):
+    def push_candidate(ncell, nfluid, nphase, ncd, g_prime, parent_nid, action_code, table):
         dom_key = (ncell, nphase, ncd)
         entry = dom_get(dom_key)
         if entry is None:
@@ -1550,47 +1156,9 @@ def _astar_spiderman(problem):
                 return
             child_exact = True
         elif table is not None:
-            if best_needed[ncell] > nfluid:
-                if not table._layer:
-                    return
-                h_val = table._turns + 2
-                child_exact = False
-            else:
-                neg_nf = -nfluid
-                lbls = labels[ncell]
-                if lbls[0][0] >= neg_nf:
-                    est = lbls[0][1]
-                else:
-                    idx = _bisect_left(lbls, (neg_nf,))
-                    est = lbls[idx][1] if idx < len(lbls) else _inf
-                if est == _inf:
-                    return
-                child_exact = True
-                if ncd:
-                    by_tile = variants[ncell]
-                    if by_tile is not None:
-                        for ci, rem in ncd:
-                            timers = by_tile.get(ci)
-                            if timers is not None:
-                                sid = timers.get(rem)
-                                if sid is not None:
-                                    if best_needed[sid] > nfluid:
-                                        if not table._layer:
-                                            return
-                                        est = table._turns + 1
-                                        child_exact = False
-                                        break
-                                    vl = labels[sid]
-                                    if vl[0][0] >= neg_nf:
-                                        alt = vl[0][1]
-                                    else:
-                                        vi = _bisect_left(vl, (neg_nf,))
-                                        alt = vl[vi][1] if vi < len(vl) else _inf
-                                    if alt > est:
-                                        est = alt
-                                        if est == _inf:
-                                            return
-                h_val = est + 1
+            h_val, child_exact = _deferred_table_h(table, ncell, nfluid, ncd)
+            if h_val == _inf:
+                return
         else:
             h_val = problem._exact_h_cell(ncell, nfluid, ncd)
             if h_val == _inf:
@@ -1612,12 +1180,7 @@ def _astar_spiderman(problem):
             if eg <= g and ef >= fluid and (eg < g or ef > fluid):
                 continue
         else:
-            stale = False
-            for eg, ef in entry:
-                if eg <= g and ef >= fluid and (eg < g or ef > fluid):
-                    stale = True
-                    break
-            if stale:
+            if any(eg <= g and ef >= fluid and (eg < g or ef > fluid) for eg, ef in entry):
                 continue
 
         if not is_exact:
@@ -1629,7 +1192,6 @@ def _astar_spiderman(problem):
                 continue
 
         if cell == dest_cell:
-            # Reconstruct search.Node chain along the winning path without re-simulating villains.
             rev_actions = [("finish",)]
             cur = nid
             while cur > 0:
@@ -1642,14 +1204,9 @@ def _astar_spiderman(problem):
                     rev_actions.append(("refill",))
                 cur = prev
             rev_actions.reverse()
-            dense_cd = [0] * len(problem.web_caches)
-            for ci, rem in active_cd:
-                dense_cd[ci] = rem
-            goal_state = (problem.destination, fluid, phase, tuple(dense_cd), True)
             node = search.Node(problem.initial)
-            last_idx = len(rev_actions) - 1
-            for idx, act in enumerate(rev_actions):
-                node = search.Node(goal_state if idx == last_idx else None, node, act, idx + 1)
+            for idx, act in enumerate(rev_actions, 1):
+                node = search.Node(problem.result(node.state, act), node, act, idx)
             return node
 
         g_prime = g + 1
@@ -1664,121 +1221,25 @@ def _astar_spiderman(problem):
             dec_cd = ()
 
         table = problem._fluid_table
-        if table is not None:
-            best_needed = table._best_needed
-            labels = table.labels
-            variants = table.variants
-        else:
-            best_needed = labels = variants = None
-
         dmg_get = villain_dmg_at(next_phase).get if has_villains else None
         for target_cell, cost in cell_swings(cell):
             next_fluid = fluid - cost - dmg_get(target_cell, 0) if dmg_get is not None else fluid - cost
-            if next_fluid < 0:
-                continue
-            dom_key = (target_cell, next_phase, dec_cd)
-            entry = dom_get(dom_key)
-            if entry is None:
-                dom[dom_key] = (g_prime, next_fluid)
-            elif type(entry) is _tuple:
-                eg, ef = entry
-                if eg <= g_prime and ef >= next_fluid:
-                    continue
-                if g_prime <= eg and next_fluid >= ef:
-                    dom[dom_key] = (g_prime, next_fluid)
-                else:
-                    dom[dom_key] = [(eg, ef), (g_prime, next_fluid)]
-            else:
-                dominated = False
-                for eg, ef in entry:
-                    if eg <= g_prime and ef >= next_fluid:
-                        dominated = True
-                        break
-                if dominated:
-                    continue
-                new_entry = [pair for pair in entry if not (g_prime <= pair[0] and next_fluid >= pair[1])]
-                new_entry.append((g_prime, next_fluid))
-                dom[dom_key] = new_entry[0] if len(new_entry) == 1 else new_entry
-
-            if target_cell == dest_cell:
-                h_child = 1
-                child_exact = True
-            elif cache_est is not None:
-                h_child = cache_est(target_cell, next_fluid, dec_cd)
-                if h_child == _inf:
-                    continue
-                child_exact = True
-            elif table is not None:
-                if best_needed[target_cell] > next_fluid:
-                    if not table._layer:
-                        continue
-                    h_child = table._turns + 2
-                    child_exact = False
-                else:
-                    neg_nf = -next_fluid
-                    lbls = labels[target_cell]
-                    if lbls[0][0] >= neg_nf:
-                        est = lbls[0][1]
-                    else:
-                        idx = _bisect_left(lbls, (neg_nf,))
-                        est = lbls[idx][1] if idx < len(lbls) else _inf
-                    if est == _inf:
-                        continue
-                    child_exact = True
-                    if dec_cd:
-                        by_tile = variants[target_cell]
-                        if by_tile is not None:
-                            for ci, rem in dec_cd:
-                                timers = by_tile.get(ci)
-                                if timers is not None:
-                                    sid = timers.get(rem)
-                                    if sid is not None:
-                                        if best_needed[sid] > next_fluid:
-                                            if not table._layer:
-                                                est = _inf
-                                                break
-                                            est = table._turns + 1
-                                            child_exact = False
-                                            break
-                                        vl = labels[sid]
-                                        if vl[0][0] >= neg_nf:
-                                            alt = vl[0][1]
-                                        else:
-                                            vi = _bisect_left(vl, (neg_nf,))
-                                            alt = vl[vi][1] if vi < len(vl) else _inf
-                                        if alt > est:
-                                            est = alt
-                                            if est == _inf:
-                                                break
-                            if est == _inf:
-                                continue
-                    h_child = est + 1
-            else:
-                h_child = problem._exact_h_cell(target_cell, next_fluid, dec_cd)
-                if h_child == _inf:
-                    continue
-                child_exact = True
-
-            child_nid = len(back)
-            back.append((nid, target_cell))
-            heappush(open_heap, (g_prime + h_child, h_child, -next_fluid, child_nid, target_cell, next_phase, dec_cd, child_exact))
+            if next_fluid >= 0:
+                push_candidate(target_cell, next_fluid, next_phase, dec_cd, g_prime, nid, target_cell, table)
 
         loc_dmg = dmg_get(cell, 0) if dmg_get is not None else 0
 
         if patrol_period > 1 or active_cd:
             wait_fluid = fluid - loc_dmg
             if wait_fluid >= 0:
-                push_candidate(
-                    cell, wait_fluid, next_phase, dec_cd,
-                    g_prime, nid, -1, table, best_needed, labels, variants,
-                )
+                push_candidate(cell, wait_fluid, next_phase, dec_cd, g_prime, nid, -1, table)
 
         if fluid < max_web_fluid:
             cache = caches_by_cell.get(cell)
             if cache is not None:
                 cidx, amount, cooldown = cache
-                if not active_cd or (len(active_cd) == 1 and active_cd[0][0] != cidx) or all(ci != cidx for ci, _ in active_cd):
-                    refill_fluid = (fluid + amount if fluid + amount < max_web_fluid else max_web_fluid) - loc_dmg
+                if not active_cd or all(ci != cidx for ci, _ in active_cd):
+                    refill_fluid = min(max_web_fluid, fluid + amount) - loc_dmg
                     if refill_fluid >= 0:
                         if cooldown == 0:
                             refill_cd = dec_cd
@@ -1792,10 +1253,7 @@ def _astar_spiderman(problem):
                             )
                         else:
                             refill_cd = tuple(sorted(dec_cd + ((cidx, cooldown),)))
-                        push_candidate(
-                            cell, refill_fluid, next_phase, refill_cd,
-                            g_prime, nid, -2, table, best_needed, labels, variants,
-                        )
+                        push_candidate(cell, refill_fluid, next_phase, refill_cd, g_prime, nid, -2, table)
 
     return None
 
@@ -1816,8 +1274,7 @@ def astar_search(problem, heuristic):
     h_root = heuristic(root)
     if h_root == math.inf:
         return None
-    root_tie = -root.state[1] if is_spiderman else 0
-    open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root)]
+    open = [(root.path_cost + h_root, h_root, -root.state[1] if is_spiderman else 0, next(counter), root)]
     best_g = {root.state: root.path_cost}
 
     while open:
@@ -1825,28 +1282,16 @@ def astar_search(problem, heuristic):
         if sigma.path_cost > best_g[sigma.state]:
             continue
         if problem.goal_test(sigma.state):
-            return sigma # Return the goal node if found - not the path to the goal node.
+            return sigma
 
-        if is_spiderman:
-            g_prime = sigma.path_cost + 1
-            for action, state_prime in problem._search_successors(sigma.state):
-                if g_prime < best_g.get(state_prime, math.inf):
-                    best_g[state_prime] = g_prime
-                    sigma_prime = search.Node(state_prime, sigma, action, g_prime)
-                    h_sigma_prime = heuristic(sigma_prime)
-                    if h_sigma_prime < math.inf:
-                        heapq.heappush(
-                            open,
-                            (g_prime + h_sigma_prime, h_sigma_prime, -state_prime[1], next(counter), sigma_prime),
-                        )
-        else:
-            for sigma_prime in sigma.expand(problem):
-                state_prime = sigma_prime.state
-                g_prime = sigma_prime.path_cost
-                if g_prime < best_g.get(state_prime, math.inf):
-                    best_g[state_prime] = g_prime
-                    h_sigma_prime = heuristic(sigma_prime)
-                    if h_sigma_prime < math.inf:
-                        heapq.heappush(open, (g_prime + h_sigma_prime, h_sigma_prime, 0, next(counter), sigma_prime))
+        for sigma_prime in sigma.expand(problem):
+            state_prime = sigma_prime.state
+            g_prime = sigma_prime.path_cost
+            if g_prime < best_g.get(state_prime, math.inf):
+                best_g[state_prime] = g_prime
+                h_sigma_prime = heuristic(sigma_prime)
+                if h_sigma_prime < math.inf:
+                    tie = -state_prime[1] if is_spiderman else 0
+                    heapq.heappush(open, (g_prime + h_sigma_prime, h_sigma_prime, tie, next(counter), sigma_prime))
 
     return None
