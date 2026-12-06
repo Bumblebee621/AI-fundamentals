@@ -25,43 +25,39 @@ class SpiderManProblem(search.Problem):
         self.max_web_fluid = spiderman["max_web_fluid"]
         self.villain_damage = spiderman["villain_damage"]
 
-        # The reachable swing destinations and their costs depend only on the map.
-        swing_costs = {}
-        terrain = []
-        for r, tiles in enumerate(city_map):
-            row = []
-            for c, tile in enumerate(tiles):
-                if tile == "I":
-                    row.append(None)
-                    continue
-                location = (r, c)
-                if tile == "D":
-                    self.destination = location
-                costs = {}
-                swing_costs[location] = costs
-                row.append((location, heights[r][c], costs))
-            terrain.append(row)
+        # Sentinel-padded flat height and compact passable-tile ID grids (-1 for walls/borders).
+        rows = len(city_map)
+        cols = len(city_map[0])
+        stride = cols + 1
+        grid_size = (rows + 1) * stride
+        grid_h = [-1] * grid_size
+        grid_id = [-1] * grid_size
+        destination = None
+        dest_id = -1
+        num_passable = 0
+        for r, (row_tiles, row_heights) in enumerate(zip(city_map, heights)):
+            base = r * stride
+            for c, (t, h) in enumerate(zip(row_tiles, row_heights)):
+                if t != "I":
+                    cell = base + c
+                    grid_h[cell] = h
+                    grid_id[cell] = num_passable
+                    if t == "D":
+                        destination = (r, c)
+                        dest_id = num_passable
+                    num_passable += 1
 
-        # Scan columns before rows to preserve up/down/left/right action order.
-        # Each open pair is seen once, when the later tile enters the window.
-        window_size = min(swing_range, max(len(terrain), len(terrain[0])))
-        for line in itertools.chain(zip(*terrain), terrain):
-            previous = deque(maxlen=window_size)
-            for current in line:
-                if current is None:
-                    previous.clear()
-                    continue
-                location, height, costs = current
-                for distance, (other, other_height, other_costs) in enumerate(reversed(previous), 1):
-                    if height > other_height:
-                        costs[other] = distance
-                        other_costs[location] = distance + (height - other_height)
-                    else:
-                        costs[other] = distance + (other_height - height)
-                        other_costs[location] = distance
-                previous.append(current)
-        self.swing_costs = swing_costs
-
+        self._rows = rows
+        self._cols = cols
+        self._stride = stride
+        self._grid_h = grid_h
+        self._grid_id = grid_id
+        self._num_passable = num_passable
+        self.destination = destination
+        self._dest_id = dest_id
+        self._dest_cell = destination[0] * stride + destination[1]
+        self._swing_cache: dict[tuple[int, int], tuple[tuple[tuple[int, int], int], ...]] = {}
+        self._swing_costs_cache = None
         self._min_swings_to_goal = None
 
         self.villain_cycles: dict[str, tuple[tuple[int, int], ...]] = {}
@@ -92,6 +88,66 @@ class SpiderManProblem(search.Problem):
         except _TableBudgetReached:
             self._fallback_to_tier2()
 
+    def _tile_swings(self, location: tuple[int, int]):
+        """Lazily compute and cache legal (target, cost) swings from one tile."""
+        swings = self._swing_cache.get(location)
+        if swings is not None:
+            return swings
+        r, c = location
+        stride = self._stride
+        grid_h = self._grid_h
+        cell = r * stride + c
+        h0 = grid_h[cell]
+        reach = self.swing_range
+        result = []
+        pos = cell
+        for d in range(1, reach + 1):
+            pos -= stride
+            hs = grid_h[pos]
+            if hs < 0:
+                break
+            result.append(((r - d, c), d + (hs - h0 if hs > h0 else 0)))
+        pos = cell
+        for d in range(1, reach + 1):
+            pos += stride
+            hs = grid_h[pos]
+            if hs < 0:
+                break
+            result.append(((r + d, c), d + (hs - h0 if hs > h0 else 0)))
+        pos = cell
+        for d in range(1, reach + 1):
+            pos -= 1
+            hs = grid_h[pos]
+            if hs < 0:
+                break
+            result.append(((r, c - d), d + (hs - h0 if hs > h0 else 0)))
+        pos = cell
+        for d in range(1, reach + 1):
+            pos += 1
+            hs = grid_h[pos]
+            if hs < 0:
+                break
+            result.append(((r, c + d), d + (hs - h0 if hs > h0 else 0)))
+        swings = tuple(result)
+        self._swing_cache[location] = swings
+        return swings
+
+    @property
+    def swing_costs(self):
+        """Lazily build the full adjacency dict only if accessed externally."""
+        if self._swing_costs_cache is None:
+            grid_h = self._grid_h
+            stride = self._stride
+            costs = {}
+            for r in range(self._rows):
+                base = r * stride
+                for c in range(self._cols):
+                    if grid_h[base + c] >= 0:
+                        loc = (r, c)
+                        costs[loc] = dict(self._tile_swings(loc))
+            self._swing_costs_cache = costs
+        return self._swing_costs_cache
+
     def _fallback_to_tier2(self):
         """Fall back from full cooldown table to 0-timer fluid table, or terrain BFS."""
         if self._table_tier >= 2:
@@ -109,20 +165,30 @@ class SpiderManProblem(search.Problem):
     def min_swings_to_goal(self):
         """Lazily compute backward BFS swing distances only if needed as fallback."""
         if self._min_swings_to_goal is None:
-            reverse_swings = {location: [] for location in self.swing_costs}
-            for source, targets in self.swing_costs.items():
-                for target, cost in targets.items():
-                    if cost <= self.max_web_fluid:
-                        reverse_swings[target].append(source)
+            grid_h = self._grid_h
+            stride = self._stride
+            capacity = self.max_web_fluid
+            reach = self.swing_range
+            dest_cell = self._dest_cell
             distances = {self.destination: 0}
-            frontier = deque([self.destination])
+            seen = {dest_cell}
+            frontier = deque([(dest_cell, self.destination[0], self.destination[1], 0)])
             while frontier:
-                target = frontier.popleft()
-                next_swings = distances[target] + 1
-                for source in reverse_swings[target]:
-                    if source not in distances:
-                        distances[source] = next_swings
-                        frontier.append(source)
+                cell, r, c, dist = frontier.popleft()
+                ht = grid_h[cell]
+                next_swings = dist + 1
+                for dr, dc, step in ((-1, 0, -stride), (1, 0, stride), (0, -1, -1), (0, 1, 1)):
+                    pos = cell
+                    for d in range(1, reach + 1):
+                        pos += step
+                        hs = grid_h[pos]
+                        if hs < 0:
+                            break
+                        if pos not in seen and d + (ht - hs if ht > hs else 0) <= capacity:
+                            seen.add(pos)
+                            sr, sc = r + dr * d, c + dc * d
+                            distances[(sr, sc)] = next_swings
+                            frontier.append((pos, sr, sc, next_swings))
             self._min_swings_to_goal = distances
         return self._min_swings_to_goal
 
@@ -144,7 +210,7 @@ class SpiderManProblem(search.Problem):
         if finished:
             return []
 
-        candidates = [("swing", target) for target in self.swing_costs[location]]
+        candidates = [("swing", target) for target, _ in self._tile_swings(location)]
         candidates.append(("wait",))
         cache = self.web_caches.get(location)
         if cache is not None and cooldowns[cache[0]] == 0:
@@ -164,7 +230,13 @@ class SpiderManProblem(search.Problem):
         next_cooldowns = [max(0, remaining - 1) for remaining in cooldowns]
         if action_name == "swing":
             target = action[1]
-            fluid -= self.swing_costs[location][target]
+            r, c = location
+            tr, tc = target
+            stride = self._stride
+            grid_h = self._grid_h
+            h0 = grid_h[r * stride + c]
+            h1 = grid_h[tr * stride + tc]
+            fluid -= abs(tr - r) + abs(tc - c) + (h1 - h0 if h1 > h0 else 0)
             location = target
         elif action_name == "refill":
             index, amount, cooldown = self.web_caches[location]
@@ -195,7 +267,7 @@ class SpiderManProblem(search.Problem):
         else:
             dec_cooldowns = cooldowns
 
-        for target, cost in self.swing_costs[location].items():
+        for target, cost in self._tile_swings(location):
             next_fluid = fluid - cost - damage_at_next.get(target, 0)
             if next_fluid >= 0:
                 yield (("swing", target), (target, next_fluid, next_phase, dec_cooldowns, False))
@@ -240,11 +312,15 @@ class _FluidTable:
     """Minimum fluid needed to arrive within each turn count, remembering one cache."""
 
     def __init__(self, problem, deadline, track_cooldowns=True):
-        self.free = {}
-        self.variants = {}
-        self._incoming, self._refills = self._reverse_edges(problem, deadline, track_cooldowns)
+        self._stride = problem._stride
+        self._grid_id = problem._grid_id
+        num_free = problem._num_passable
+        self.variants = [None] * num_free
+        self._stationary_dmg, self._incoming, self._refills = self._reverse_edges(
+            problem, deadline, track_cooldowns
+        )
         num_states = len(self._incoming)
-        goal = self.free[problem.destination]
+        goal = problem._dest_id
         capacity = problem.max_web_fluid
         self._capacity = capacity
         self._best_needed = [capacity + 1] * num_states
@@ -265,64 +341,194 @@ class _FluidTable:
 
     def _reverse_edges(self, problem, deadline, track_cooldowns=True):
         self._check_time(deadline)
-        damage = {}
+        rows = problem._rows
+        cols = problem._cols
+        stride = self._stride
+        grid_h = problem._grid_h
+        grid_id = self._grid_id
+        num_free = problem._num_passable
+        dest_id = problem._dest_id
+        capacity = problem.max_web_fluid
+        reach = problem.swing_range
         villain_dmg = problem.villain_damage
+
+        dmg_by_state = None
         for cycle in problem.villain_cycles.values():
             tile = cycle[0]
             if all(position == tile for position in cycle):
-                damage[tile] = damage.get(tile, 0) + villain_dmg
+                if dmg_by_state is None:
+                    dmg_by_state = [0] * num_free
+                tid = grid_id[tile[0] * stride + tile[1]]
+                if tid >= 0:
+                    dmg_by_state[tid] += villain_dmg
 
-        swing_costs = problem.swing_costs
-        capacity = problem.max_web_fluid
-        web_caches = problem.web_caches
-        destination = problem.destination
-        free = self.free
-
-        tiles = list(swing_costs)
-        num_tiles = len(tiles)
-        for idx, tile in enumerate(tiles):
-            free[tile] = idx
-        dest_id = free[destination]
-
-        # Each source has at most one swing or wait into a given target.
-        incoming = [{} for _ in range(num_tiles)]
-        refills = [None] * num_tiles
+        incoming = [{} for _ in range(num_free)]
+        refills = [None] * num_free
         edge_count = 0
 
-        if not track_cooldowns:
-            # 0-timer fluid-only relaxation: one state per tile, no cooldown variants.
-            for tile_id, tile in enumerate(tiles):
-                if not (tile_id & 4095) and perf_counter() >= deadline:
+        # Pass 1: build free-state reverse swing dicts directly from grid_h/grid_id in one pairwise scan.
+        r_eff = reach if reach <= capacity else capacity
+        if r_eff > 0:
+            no_climb_cap = r_eff + max(grid_h) <= capacity
+            # Horizontal scan
+            for r in range(rows):
+                if not (r & 63) and perf_counter() >= deadline:
                     raise _TableBudgetReached
-                if tile_id == dest_id:
-                    continue
-                for target, cost in swing_costs[tile].items():
-                    spend = cost + damage.get(target, 0)
-                    if spend <= capacity:
-                        incoming[free[target]][tile_id] = spend
-                        edge_count += 1
-                cache = web_caches.get(tile)
-                if cache is not None:
-                    dmg = damage.get(tile, 0)
-                    bucket = refills[tile_id]
-                    if bucket is None:
-                        refills[tile_id] = [(tile_id, dmg, cache[1])]
-                    else:
-                        bucket.append((tile_id, dmg, cache[1]))
-                    edge_count += 1
+                base = r * stride
+                run_s = base
+                if no_climb_cap:
+                    for u_cell in range(base, base + cols):
+                        hu = grid_h[u_cell]
+                        if hu < 0:
+                            run_s = u_cell + 1
+                            continue
+                        uid = grid_id[u_cell]
+                        inc_u = incoming[uid]
+                        lo = u_cell - r_eff
+                        if lo < run_s:
+                            lo = run_s
+                        for v_cell in range(lo, u_cell):
+                            vid = grid_id[v_cell]
+                            hv = grid_h[v_cell]
+                            d = u_cell - v_cell
+                            if hu == hv:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d
+                            elif hu > hv:
+                                inc_u[vid] = d + hu - hv
+                                incoming[vid][uid] = d
+                            else:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d + hv - hu
+                        edge_count += 2 * (u_cell - lo)
+                else:
+                    for u_cell in range(base, base + cols):
+                        hu = grid_h[u_cell]
+                        if hu < 0:
+                            run_s = u_cell + 1
+                            continue
+                        uid = grid_id[u_cell]
+                        inc_u = incoming[uid]
+                        lo = u_cell - r_eff
+                        if lo < run_s:
+                            lo = run_s
+                        for v_cell in range(lo, u_cell):
+                            vid = grid_id[v_cell]
+                            hv = grid_h[v_cell]
+                            d = u_cell - v_cell
+                            if hu == hv:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d
+                                edge_count += 2
+                            elif hu > hv:
+                                c_vu = d + hu - hv
+                                if c_vu <= capacity:
+                                    inc_u[vid] = c_vu
+                                    edge_count += 1
+                                incoming[vid][uid] = d
+                                edge_count += 1
+                            else:
+                                inc_u[vid] = d
+                                edge_count += 1
+                                c_uv = d + hv - hu
+                                if c_uv <= capacity:
+                                    incoming[vid][uid] = c_uv
+                                    edge_count += 1
                 if edge_count >= 1_000_000:
                     raise _TableBudgetReached
-            return incoming, refills
+
+            # Vertical scan
+            max_step = r_eff * stride
+            end_cell = rows * stride
+            for c in range(cols):
+                if not (c & 63) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                run_s = c
+                if no_climb_cap:
+                    for u_cell in range(c, end_cell, stride):
+                        hu = grid_h[u_cell]
+                        if hu < 0:
+                            run_s = u_cell + stride
+                            continue
+                        uid = grid_id[u_cell]
+                        inc_u = incoming[uid]
+                        lo = u_cell - max_step
+                        if lo < run_s:
+                            lo = run_s
+                        d = (u_cell - lo) // stride
+                        edge_count += 2 * d
+                        for v_cell in range(lo, u_cell, stride):
+                            vid = grid_id[v_cell]
+                            hv = grid_h[v_cell]
+                            if hu == hv:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d
+                            elif hu > hv:
+                                inc_u[vid] = d + hu - hv
+                                incoming[vid][uid] = d
+                            else:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d + hv - hu
+                            d -= 1
+                else:
+                    for u_cell in range(c, end_cell, stride):
+                        hu = grid_h[u_cell]
+                        if hu < 0:
+                            run_s = u_cell + stride
+                            continue
+                        uid = grid_id[u_cell]
+                        inc_u = incoming[uid]
+                        lo = u_cell - max_step
+                        if lo < run_s:
+                            lo = run_s
+                        d = (u_cell - lo) // stride
+                        for v_cell in range(lo, u_cell, stride):
+                            vid = grid_id[v_cell]
+                            hv = grid_h[v_cell]
+                            if hu == hv:
+                                inc_u[vid] = d
+                                incoming[vid][uid] = d
+                                edge_count += 2
+                            elif hu > hv:
+                                c_vu = d + hu - hv
+                                if c_vu <= capacity:
+                                    inc_u[vid] = c_vu
+                                    edge_count += 1
+                                incoming[vid][uid] = d
+                                edge_count += 1
+                            else:
+                                inc_u[vid] = d
+                                edge_count += 1
+                                c_uv = d + hv - hu
+                                if c_uv <= capacity:
+                                    incoming[vid][uid] = c_uv
+                                    edge_count += 1
+                            d -= 1
+                if edge_count >= 1_000_000:
+                    raise _TableBudgetReached
+
+        web_caches = problem.web_caches
+        if not track_cooldowns:
+            for (r, c), (_, amount, _) in web_caches.items():
+                tid = grid_id[r * stride + c]
+                if tid < 0 or tid == dest_id:
+                    continue
+                dmg = dmg_by_state[tid] if dmg_by_state is not None else 0
+                bucket = refills[tid]
+                if bucket is None:
+                    refills[tid] = [(tid, dmg, amount)]
+                else:
+                    bucket.append((tid, dmg, amount))
+            return dmg_by_state, incoming, refills
 
         variants = self.variants
-        reach = problem.swing_range
         timer_states = []
 
-        def get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem):
-            by_tile = variants.get(target)
+        def get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, rem):
+            by_tile = variants[target_id]
             if by_tile is None:
                 timers = {}
-                variants[target] = {cache_index: timers}
+                variants[target_id] = {cache_index: timers}
             else:
                 timers = by_tile.get(cache_index)
                 if timers is None:
@@ -334,126 +540,98 @@ class _FluidTable:
                         return sid
             sid = len(incoming)
             timers[rem] = sid
-            timer_states.append((sid, target_id, target, cache_tile_id, cache_r, cache_c, cache_index, rem))
+            timer_states.append((sid, target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, rem))
             incoming.append({})
             refills.append(None)
+            if dmg_by_state is not None:
+                dmg_by_state.append(dmg_by_state[target_id])
             return sid
 
-        # Pass 1: emit all free-state swing edges without precomputing swings for non-cache tiles.
-        if damage:
-            damage_get = damage.get
-            for tile_id, tile in enumerate(tiles):
-                if not (tile_id & 4095) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                if tile_id == dest_id:
-                    continue
-                for target, cost in swing_costs[tile].items():
-                    spend = cost + damage_get(target, 0)
-                    if spend <= capacity:
-                        incoming[free[target]][tile_id] = spend
-                        edge_count += 1
-                if edge_count >= 1_000_000:
-                    raise _TableBudgetReached
-        else:
-            for tile_id, tile in enumerate(tiles):
-                if not (tile_id & 4095) and perf_counter() >= deadline:
-                    raise _TableBudgetReached
-                if tile_id == dest_id:
-                    continue
-                for target, cost in swing_costs[tile].items():
-                    if cost <= capacity:
-                        incoming[free[target]][tile_id] = cost
-                        edge_count += 1
-                if edge_count >= 1_000_000:
-                    raise _TableBudgetReached
-
-        # Emit free-state refill edges and seed Pass 2 cooldown states directly from web_caches.
-        for tile, (cache_index, amount, cooldown) in web_caches.items():
-            tile_id = free.get(tile)
-            if tile_id is None or tile_id == dest_id:
+        caches_by_id = {}
+        for (r, c), info in web_caches.items():
+            cell = r * stride + c
+            tid = grid_id[cell]
+            if tid < 0 or tid == dest_id:
                 continue
-            dmg = damage.get(tile, 0) if damage else 0
+            caches_by_id[tid] = info
+            cache_index, amount, cooldown = info
+            dmg = dmg_by_state[tid] if dmg_by_state is not None else 0
             if cooldown > 0:
-                dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], cache_index, cooldown)
+                dest = get_variant(tid, cell, r, c, tid, r, c, cache_index, cooldown)
             else:
-                dest = tile_id
+                dest = tid
             bucket = refills[dest]
             if bucket is None:
-                refills[dest] = [(tile_id, dmg, amount)]
+                refills[dest] = [(tid, dmg, amount)]
             else:
-                bucket.append((tile_id, dmg, amount))
+                bucket.append((tid, dmg, amount))
             edge_count += 1
-        if edge_count >= 1_000_000:
-            raise _TableBudgetReached
 
-        # Pass 2: expand discovered cooldown timer states (caching swings lazily per tile).
+        # Pass 2: expand discovered cooldown timer states directly from grid_h/grid_id.
         cached_swings = {}
-        for idx, (sid, tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
+        dirs = ((-1, 0, -stride), (1, 0, stride), (0, -1, -1), (0, 1, 1))
+        for idx, (sid, tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, remaining) in enumerate(timer_states):
             if not (idx & 4095) and perf_counter() >= deadline:
                 raise _TableBudgetReached
             swings = cached_swings.get(tile_id)
             if swings is None:
-                if damage:
-                    swings = []
-                    for target, cost in swing_costs[tile].items():
-                        spend = cost + damage.get(target, 0)
-                        if spend <= capacity:
-                            swings.append((free[target], target, spend))
-                else:
-                    swings = [
-                        (free[target], target, cost)
-                        for target, cost in swing_costs[tile].items()
-                        if cost <= capacity
-                    ]
+                h0 = grid_h[cell]
+                swings = []
+                for dr, dc, step in dirs:
+                    pos = cell
+                    for d in range(1, reach + 1):
+                        pos += step
+                        hs = grid_h[pos]
+                        if hs < 0:
+                            break
+                        cost = d + (hs - h0 if hs > h0 else 0)
+                        if cost <= capacity:
+                            swings.append((grid_id[pos], pos, r + dr * d, c + dc * d, cost))
                 cached_swings[tile_id] = swings
-            dmg = damage.get(tile, 0) if damage else 0
+
             if remaining == 1:
-                for target_id, _, spend in swings:
-                    incoming[target_id][sid] = spend
-                incoming[tile_id][sid] = dmg
+                for target_id, _, _, _, cost in swings:
+                    incoming[target_id][sid] = cost
+                incoming[tile_id][sid] = 0
             elif remaining == 2:
-                # With next_rem == 1, only the cache tile itself keeps its cooldown timer.
-                for target_id, target, spend in swings:
+                for target_id, target_cell, tr, tc, cost in swings:
                     if target_id == cache_tile_id:
-                        dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, 1)
+                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, 1)
                     else:
                         dest = target_id
-                    incoming[dest][sid] = spend
+                    incoming[dest][sid] = cost
                 wait_dest = (
-                    get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, 1)
+                    get_variant(tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, 1)
                     if tile_id == cache_tile_id
                     else tile_id
                 )
-                incoming[wait_dest][sid] = dmg
+                incoming[wait_dest][sid] = 0
             else:
                 next_rem = remaining - 1
-                # With next_rem >= 2, keep timer on cache_tile or any tile within 1 return swing.
-                for target_id, target, spend in swings:
+                for target_id, target_cell, tr, tc, cost in swings:
                     if target_id == dest_id:
                         dest = target_id
                     elif target_id == cache_tile_id:
-                        dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                    elif (
+                        (tr == cache_r and -reach <= tc - cache_c <= reach)
+                        or (tc == cache_c and -reach <= tr - cache_r <= reach)
+                    ):
+                        dest = get_variant(target_id, target_cell, tr, tc, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
                     else:
-                        tr, tc = target
-                        if (
-                            (tr == cache_r and -reach <= tc - cache_c <= reach)
-                            or (tc == cache_c and -reach <= tr - cache_r <= reach)
-                        ):
-                            dest = get_variant(target_id, target, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
-                        else:
-                            dest = target_id
-                    incoming[dest][sid] = spend
+                        dest = target_id
+                    incoming[dest][sid] = cost
 
-                # Every tile in timer_states is already within 1 return swing of cache_tile.
-                wait_dest = get_variant(tile_id, tile, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
-                incoming[wait_dest][sid] = dmg
+                wait_dest = get_variant(tile_id, cell, r, c, cache_tile_id, cache_r, cache_c, cache_index, next_rem)
+                incoming[wait_dest][sid] = 0
 
             edge_count += len(swings) + 1
-            cache = web_caches.get(tile)
+            cache = caches_by_id.get(tile_id)
             if cache is not None and tile_id != cache_tile_id:
                 new_index, amount, cooldown = cache
+                dmg = dmg_by_state[tile_id] if dmg_by_state is not None else 0
                 if cooldown > 0:
-                    dest = get_variant(tile_id, tile, tile_id, tile[0], tile[1], new_index, cooldown)
+                    dest = get_variant(tile_id, cell, r, c, tile_id, r, c, new_index, cooldown)
                 else:
                     dest = tile_id
                 bucket = refills[dest]
@@ -465,36 +643,57 @@ class _FluidTable:
             if edge_count >= 1_000_000:
                 raise _TableBudgetReached
 
-        return incoming, refills
+        return dmg_by_state, incoming, refills
 
     def _advance(self, deadline):
         # Expand one backward turn layer; more turns help only if they reduce required fluid.
         if perf_counter() >= deadline:
             raise _TableBudgetReached
         incoming = self._incoming
+        dmg_by_state = self._stationary_dmg
         refills = self._refills
         best_needed = self._best_needed
         capacity = self._capacity
         label_count = self._label_count
         following = {}
-        for target, needed in self._layer.items():
-            for source, spend in incoming[target].items():
-                required = needed + spend
-                if required < best_needed[source]:
-                    best_needed[source] = required
-                    following[source] = required
-            refill_edges = refills[target]
-            if refill_edges is not None:
-                for source, spend, refill in refill_edges:
-                    # For a refill the tank cap applies before end-of-turn damage.
-                    before_spending = needed + spend
-                    if before_spending <= capacity:
-                        required = before_spending - refill
-                        if required < 0:
-                            required = 0
+        if dmg_by_state is None:
+            for target, needed in self._layer.items():
+                for source, spend in incoming[target].items():
+                    required = needed + spend
+                    if required < best_needed[source]:
+                        best_needed[source] = required
+                        following[source] = required
+                refill_edges = refills[target]
+                if refill_edges is not None:
+                    for source, spend, refill in refill_edges:
+                        before_spending = needed + spend
+                        if before_spending <= capacity:
+                            required = before_spending - refill
+                            if required < 0:
+                                required = 0
+                            if required < best_needed[source]:
+                                best_needed[source] = required
+                                following[source] = required
+        else:
+            for target, needed in self._layer.items():
+                base = needed + dmg_by_state[target]
+                if base <= capacity:
+                    for source, spend in incoming[target].items():
+                        required = base + spend
                         if required < best_needed[source]:
                             best_needed[source] = required
                             following[source] = required
+                refill_edges = refills[target]
+                if refill_edges is not None:
+                    for source, spend, refill in refill_edges:
+                        before_spending = needed + spend
+                        if before_spending <= capacity:
+                            required = before_spending - refill
+                            if required < 0:
+                                required = 0
+                            if required < best_needed[source]:
+                                best_needed[source] = required
+                                following[source] = required
         if label_count + len(following) >= 500_000:
             raise _TableBudgetReached
         self._turns += 1
@@ -526,10 +725,11 @@ class _FluidTable:
         return labels[index][1] if index < len(labels) else math.inf
 
     def travel_turns(self, tile, fluid, cooldowns):
-        estimate = self._first_affordable(self.free[tile], fluid)
+        tid = self._grid_id[tile[0] * self._stride + tile[1]]
+        estimate = self._first_affordable(tid, fluid)
         if estimate == math.inf:
             return math.inf
-        by_tile = self.variants.get(tile)
+        by_tile = self.variants[tid]
         if by_tile is not None:
             for cache_index, timers in by_tile.items():
                 state_id = timers.get(cooldowns[cache_index])
