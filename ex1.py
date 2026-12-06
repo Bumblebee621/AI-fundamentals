@@ -430,6 +430,19 @@ class _TableBudgetReached(Exception):
 class _Terrain:
     """Reverse swing and fluid distances. Each bit represents a passable tile."""
 
+    @staticmethod
+    def _doubling_jumps(reach):
+        """Return jump sizes expanding distance 1..reach in O(log reach) bit ops."""
+        if reach <= 1:
+            return ()
+        jumps = []
+        cov = 1
+        while cov < reach:
+            j = cov if cov <= reach - cov else (reach - cov)
+            jumps.append(j)
+            cov += j
+        return tuple(jumps)
+
     def __init__(self, problem, deadline):
         self.capacity = problem.max_web_fluid
         rows, cols = problem._rows, problem._cols
@@ -456,22 +469,53 @@ class _Terrain:
             by_height[h] = int(packed.translate(digits), 2)
             digits[codes[h]] = ord('0')
         passable = sum(by_height.values())
+        self.passable = passable
         lower = 0
         extremes = []
         for h, bits in sorted(by_height.items()):
             extremes.append((bits, lower, passable ^ (lower | bits)))
             lower |= bits
 
-        self.swings = []
-        self.fluid_moves = []
-        for step, size in ((1, cols), (self.stride, rows)):
+        # Precompute binary-doubling passability masks for O(log R) swing BFS.
+        reach = min(problem.swing_range, self.capacity)
+        r_h = min(reach, cols - 1)
+        r_v = min(reach, rows - 1)
+        self._has_h = r_h > 0
+        self._has_v = r_v > 0
+
+        def build_doubling(step, dim_reach):
+            jumps = self._doubling_jumps(dim_reach)
+            if not jumps:
+                return ()
+            needed = set(jumps)
+            max_k = max(needed)
+            cur_p = passable
+            cur_n = passable
+            mp = {1: passable}
+            mn = {1: passable}
+            for k in range(2, max_k + 1):
+                cur_p = cur_p & (passable << ((k - 1) * step))
+                cur_n = cur_n & (passable >> ((k - 1) * step))
+                if k in needed:
+                    mp[k] = cur_p
+                    mn[k] = cur_n
+            return tuple((j * step, None if j == 1 else mp[j], None if j == 1 else mn[j]) for j in jumps)
+
+        self._dbl_h = build_doubling(1, r_h)
+        self._dbl_v = build_doubling(self.stride, r_v)
+
+        self.unit_p1 = 0
+        self.unit_m1 = 0
+        self.unit_ps = 0
+        self.unit_ms = 0
+        extra_moves = []
+        for step, dim_size in ((1, cols), (self.stride, rows)):
             valid = passable
-            for distance in range(1, min(problem.swing_range, self.capacity, size - 1) + 1):
+            for distance in range(1, min(problem.swing_range, self.capacity, dim_size - 1) + 1):
                 if perf_counter() >= deadline:
                     raise _TableBudgetReached
                 shift = distance * step
                 valid &= passable << shift
-                self.swings.append((shift, valid, valid >> shift))
                 for positive, legal in ((True, valid), (False, valid >> shift)):
                     slide = int.__lshift__ if positive else int.__rshift__
                     if distance > 1:
@@ -498,60 +542,178 @@ class _Terrain:
                                         masks[cost] = masks.get(cost, 0) | climbed
                     if base:
                         masks[distance] = base
-                    self.fluid_moves.extend((cost, shift, positive, mask)
-                                            for cost, mask in masks.items() if cost <= self.capacity)
-                if (len(self.fluid_moves) + 2 * len(self.swings)) * ((self.size + 7) // 8) > 32_000_000:
+                    for cost, mask in masks.items():
+                        if cost > self.capacity:
+                            continue
+                        if cost == 1:
+                            if step == 1:
+                                if positive:
+                                    self.unit_p1 |= mask
+                                else:
+                                    self.unit_m1 |= mask
+                            else:
+                                if positive:
+                                    self.unit_ps |= mask
+                                else:
+                                    self.unit_ms |= mask
+                        else:
+                            extra_moves.append((cost, shift, positive, mask))
+                if (len(extra_moves) + 4 + 2 * (len(self._dbl_h) + len(self._dbl_v))) * ((self.size + 7) // 8) > 32_000_000:
                     raise _TableBudgetReached
-        self.fluid_moves.sort()
+        extra_moves.sort()
+        self.extra_moves = extra_moves
+        trig = 0
+        for _, shift, positive, mask in extra_moves:
+            trig |= (mask >> shift) if positive else (mask << shift)
+        self.extra_trigger = trig
 
     def distances(self, target, deadline):
         capacity = self.capacity
-        row = target // self.stride
+        stride = self.stride
+        row = target // stride
         # Every tile on a feasible final leg lies within capacity steps of the target.
-        start = max(0, row - capacity) * self.stride
-        stop = min(self.size, (row + capacity + 1) * self.stride)
+        start = max(0, row - capacity) * stride
+        stop = min(self.size, (row + capacity + 1) * stride)
         window = (1 << (stop - start)) - 1
-        moves = [(cost, shift, positive, local) for cost, shift, positive, mask in self.fluid_moves
-                 if (local := (mask >> start) & window)]
+
+        m_p1 = (self.unit_p1 >> start) & window
+        m_m1 = (self.unit_m1 >> start) & window
+        m_ps = (self.unit_ps >> start) & window
+        m_ms = (self.unit_ms >> start) & window
+
+        local_trig = (self.extra_trigger >> start) & window
+        if local_trig:
+            extra_moves = [
+                (cost, shift, positive, local)
+                for cost, shift, positive, mask in self.extra_moves
+                if (local := (mask >> start) & window)
+            ]
+        else:
+            extra_moves = ()
+
         seed = 1 << (target - start)
         pending = [0] * (capacity + 1)
         pending[0] = seed
         fluid_layers = []
         reached = 0
-        for cost, offered in enumerate(pending):
-            if not (cost & 15) and perf_counter() >= deadline:
-                raise _TableBudgetReached
-            front = offered & ~reached
-            reached |= front
-            fluid_layers.append(reached)
-            if front:
-                for extra, shift, positive, mask in moves:
-                    if cost + extra > capacity:
-                        break
-                    moved = front << shift if positive else front >> shift
-                    pending[cost + extra] |= moved & mask
+        max_pending = 0
+
+        if extra_moves:
+            min_extra = extra_moves[0][0]
+            for cost in range(capacity + 1):
+                if cost > max_pending:
+                    break
+                if not (cost & 15) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                front = pending[cost] & ~reached
+                reached |= front
+                fluid_layers.append(reached)
+                if front:
+                    if cost < capacity:
+                        nxt = (
+                            ((front << 1) & m_p1)
+                            | ((front >> 1) & m_m1)
+                            | ((front << stride) & m_ps)
+                            | ((front >> stride) & m_ms)
+                        )
+                        if nxt:
+                            pending[cost + 1] |= nxt
+                            if cost + 1 > max_pending:
+                                max_pending = cost + 1
+                    if cost + min_extra <= capacity:
+                        cfront = front & local_trig
+                        if cfront:
+                            for extra, shift, positive, mask in extra_moves:
+                                nc = cost + extra
+                                if nc > capacity:
+                                    break
+                                moved = (cfront << shift) if positive else (cfront >> shift)
+                                hit = moved & mask
+                                if hit:
+                                    pending[nc] |= hit
+                                    if nc > max_pending:
+                                        max_pending = nc
+        else:
+            for cost in range(capacity + 1):
+                if cost > max_pending:
+                    break
+                if not (cost & 15) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+                front = pending[cost] & ~reached
+                reached |= front
+                fluid_layers.append(reached)
+                if front and cost < capacity:
+                    nxt = (
+                        ((front << 1) & m_p1)
+                        | ((front >> 1) & m_m1)
+                        | ((front << stride) & m_ps)
+                        | ((front >> stride) & m_ms)
+                    )
+                    if nxt:
+                        pending[cost + 1] |= nxt
+                        max_pending = cost + 1
+
+        # Tighten to the byte-aligned span of actually reached tiles before swing BFS & unpack.
+        lo_shift = ((reached & -reached).bit_length() - 1) & ~7
+        new_start = start + lo_shift
+        if lo_shift:
+            reached_t = reached >> lo_shift
+            seed_t = seed >> lo_shift
+        else:
+            reached_t = reached
+            seed_t = seed
+        wbits = reached_t.bit_length()
+        size = (wbits + 7) // 8
 
         # Both distances are optimistic. Swing paths may use any tile with a
         # feasible fluid route to the destination of this leg.
-        swings = [(s, (p >> start) & reached, (n >> start) & reached) for s, p, n in self.swings]
-        seen = front = seed
-        swing_layers = [seed]
-        while seen != reached:
-            following = 0
-            for shift, positive, negative in swings:
-                following |= ((front << shift) & positive) | ((front >> shift) & negative)
-            front = following & ~seen
-            seen |= front
-            assert front, "A fluid-reachable tile must also be reachable by swings"
-            swing_layers.append(seen)
-            if not (len(swing_layers) & 15) and perf_counter() >= deadline:
-                raise _TableBudgetReached
-        size = (stop - start + 7) // 8
+        seen = front = seed_t
+        swing_layers = [seed_t]
+        if seen != reached_t:
+            win = (1 << wbits) - 1
+            pl = (self.passable >> new_start) & win
+            has_h = self._has_h
+            has_v = self._has_v
+            loc_h = tuple(
+                (sh, pl if mp is None else ((mp >> new_start) & win), pl if mn is None else ((mn >> new_start) & win))
+                for sh, mp, mn in self._dbl_h
+            ) if has_h else ()
+            loc_v = tuple(
+                (sh, pl if mp is None else ((mp >> new_start) & win), pl if mn is None else ((mn >> new_start) & win))
+                for sh, mp, mn in self._dbl_v
+            ) if has_v else ()
+            while seen != reached_t:
+                following = 0
+                if has_h:
+                    xr = (front << 1) & pl
+                    xl = (front >> 1) & pl
+                    for sh, mp, mn in loc_h:
+                        xr |= (xr << sh) & mp
+                        xl |= (xl >> sh) & mn
+                    following = xr | xl
+                if has_v:
+                    xd = (front << stride) & pl
+                    xu = (front >> stride) & pl
+                    for sh, mp, mn in loc_v:
+                        xd |= (xd << sh) & mp
+                        xu |= (xu >> sh) & mn
+                    following |= xd | xu
+                front = following & reached_t & ~seen
+                seen |= front
+                assert front, "A fluid-reachable tile must also be reachable by swings"
+                swing_layers.append(seen)
+                if not (len(swing_layers) & 15) and perf_counter() >= deadline:
+                    raise _TableBudgetReached
+
         lane_mask = int.from_bytes(b'\x01' * size, 'little')
-        return start, self._unpack(fluid_layers, size, lane_mask), self._unpack(swing_layers, size, lane_mask)
+        return (
+            new_start,
+            self._unpack(fluid_layers, size, lane_mask, lo_shift),
+            self._unpack(swing_layers, size, lane_mask, 0),
+        )
 
     @staticmethod
-    def _unpack(layers, size, lane_mask):
+    def _unpack(layers, size, lane_mask, lo_shift=0):
         """Store distance + 1 per byte; zero means unreachable."""
         last = len(layers)
         planes = []
@@ -562,6 +724,8 @@ class _Terrain:
             # before that boundary toggles every earlier tile in one operation.
             for i in range(period if digit else 2, last + 1, period):
                 plane ^= layers[i - 2]
+            if lo_shift:
+                plane >>= lo_shift
             planes.append(plane)
         result = bytearray(8 * size)
         for lane in range(8):
