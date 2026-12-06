@@ -63,19 +63,65 @@ class SpiderManProblem(search.Problem):
         }
 
         # State fields: location, web fluid, patrol phase, cache cooldowns, finished.
+        start_loc = tuple(spiderman["starting_location"])
+        start_fluid = spiderman["starting_web_fluid"]
         initial_state = (
-            tuple(spiderman["starting_location"]),
-            spiderman["starting_web_fluid"],
+            start_loc,
+            start_fluid,
             0,
             (0,) * len(self.web_caches),
             False,
         )
         super().__init__(initial_state)
+
+        self._trivially_unsolvable = False
+        if start_loc == destination:
+            self._table_tier = 3
+            self._fluid_table = None
+            return
+
+        # Fast-fail if Spider-Man cannot legally leave the start tile or nothing can enter the goal.
+        start_cache = self.web_caches.get(start_loc)
+        max_start_fluid = (
+            self.max_web_fluid
+            if (start_cache is not None and start_cache[1] > 0)
+            else start_fluid
+        )
+        if not any(cost <= max_start_fluid for _, cost in self._tile_swings(start_loc)):
+            self._trivially_unsolvable = True
+            self._table_tier = 3
+            self._fluid_table = None
+            return
+        if not self._has_incoming_swing_to_dest():
+            self._trivially_unsolvable = True
+            self._table_tier = 3
+            self._fluid_table = None
+            return
+
         self._table_tier = 1
         try:
             self._fluid_table = _FluidTable(self, setup_deadline, track_cooldowns=True)
         except _TableBudgetReached:
             self._fallback_to_tier2()
+
+    def _has_incoming_swing_to_dest(self) -> bool:
+        """Return True if at least one passable tile can swing onto destination within max_web_fluid."""
+        grid_h = self._grid_h
+        stride = self._stride
+        dest_cell = self._dest_cell
+        ht = grid_h[dest_cell]
+        cap = self.max_web_fluid
+        reach = self.swing_range
+        for step in (-stride, stride, -1, 1):
+            pos = dest_cell
+            for d in range(1, reach + 1):
+                pos += step
+                hs = grid_h[pos]
+                if hs < 0:
+                    break
+                if d + (ht - hs if ht > hs else 0) <= cap:
+                    return True
+        return False
 
     def _tile_swings(self, location: tuple[int, int]):
         """Lazily compute and cache legal (target, cost) swings from one tile."""
@@ -285,6 +331,10 @@ class SpiderManProblem(search.Problem):
         location, fluid, _, cooldowns, finished = node.state
         if finished:
             return 0
+        if location == self.destination:
+            return 1
+        if self._trivially_unsolvable:
+            return math.inf
         while self._fluid_table is not None:
             try:
                 return self._fluid_table.travel_turns(location, fluid, cooldowns) + 1
@@ -863,6 +913,37 @@ class _FluidTable:
                             return math.inf
         return estimate
 
+    def travel_turns_nonblocking(self, tile, fluid, cooldowns):
+        """Return (turns_lower_bound, is_exact) without advancing the DP table."""
+        cell = tile[0] * self._stride + tile[1]
+        best_needed = self._best_needed
+        if best_needed[cell] > fluid:
+            if not self._layer:
+                return math.inf, True
+            return self._turns + 1, False
+        labels = self.labels[cell]
+        index = bisect_left(labels, (-fluid,))
+        estimate = labels[index][1] if index < len(labels) else math.inf
+        if estimate == math.inf:
+            return math.inf, True
+        by_tile = self.variants[cell]
+        if by_tile is not None:
+            for cache_index, timers in by_tile.items():
+                state_id = timers.get(cooldowns[cache_index])
+                if state_id is not None:
+                    if best_needed[state_id] > fluid:
+                        if not self._layer:
+                            return math.inf, True
+                        return self._turns + 1, False
+                    v_labels = self.labels[state_id]
+                    v_idx = bisect_left(v_labels, (-fluid,))
+                    alt = v_labels[v_idx][1] if v_idx < len(v_labels) else math.inf
+                    if alt > estimate:
+                        estimate = alt
+                        if estimate == math.inf:
+                            return math.inf, True
+        return estimate, True
+
 
 def create_spiderman_problem(game):
     return SpiderManProblem(game)
@@ -873,11 +954,70 @@ def astar_search(problem, heuristic):
     # Break f-ties toward smaller h (deeper g), then higher web fluid, then FIFO.
     counter = itertools.count()
     is_spiderman = type(problem) is SpiderManProblem
+    use_deferred = (
+        is_spiderman
+        and getattr(heuristic, "__self__", None) is problem
+        and getattr(heuristic, "__func__", None) is SpiderManProblem.h
+    )
     root = search.Node(problem.initial)
     h_root = heuristic(root)
     if h_root == math.inf:
         return None
     root_tie = -root.state[1] if is_spiderman else 0
+
+    if use_deferred:
+        open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root, True)]
+        best_g = {root.state: root.path_cost}
+        destination = problem.destination
+
+        while open:
+            _, h_val, _, _, sigma, is_exact = heapq.heappop(open)
+            if sigma.path_cost > best_g[sigma.state]:
+                continue
+            if not is_exact:
+                h_new = problem.h(sigma)
+                if h_new == math.inf:
+                    continue
+                if h_new > h_val:
+                    heapq.heappush(
+                        open,
+                        (sigma.path_cost + h_new, h_new, -sigma.state[1], next(counter), sigma, True),
+                    )
+                    continue
+            if sigma.state[-1]:
+                return sigma
+
+            g_prime = sigma.path_cost + 1
+            table = problem._fluid_table
+            for action, state_prime in problem._search_successors(sigma.state):
+                if g_prime < best_g.get(state_prime, math.inf):
+                    best_g[state_prime] = g_prime
+                    sigma_prime = search.Node(state_prime, sigma, action, g_prime)
+                    if state_prime[-1]:
+                        h_sigma_prime, child_exact = 0, True
+                    elif state_prime[0] == destination:
+                        h_sigma_prime, child_exact = 1, True
+                    elif table is not None:
+                        est, child_exact = table.travel_turns_nonblocking(
+                            state_prime[0], state_prime[1], state_prime[3]
+                        )
+                        h_sigma_prime = est + 1 if est < math.inf else math.inf
+                    else:
+                        h_sigma_prime, child_exact = problem.h(sigma_prime), True
+                    if h_sigma_prime < math.inf:
+                        heapq.heappush(
+                            open,
+                            (
+                                g_prime + h_sigma_prime,
+                                h_sigma_prime,
+                                -state_prime[1],
+                                next(counter),
+                                sigma_prime,
+                                child_exact,
+                            ),
+                        )
+        return None
+
     open = [(root.path_cost + h_root, h_root, root_tie, next(counter), root)]
     best_g = {root.state: root.path_cost}
 
